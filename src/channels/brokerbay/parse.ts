@@ -108,7 +108,8 @@ export function parseLooseDate(s: string, timeZone = "America/Toronto"): Date | 
   return null;
 }
 
-function localWallTimeToUtc(wallAsUtc: Date, timeZone: string): Date {
+/** Interpret a Date whose UTC fields hold a local wall-clock time as that time in `timeZone`. */
+export function localWallTimeToUtc(wallAsUtc: Date, timeZone: string): Date {
   let candidate = wallAsUtc.getTime();
   for (let i = 0; i < 2; i++) {
     const parts = new Intl.DateTimeFormat("en-CA", {

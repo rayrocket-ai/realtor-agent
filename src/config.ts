@@ -38,6 +38,27 @@ const envSchema = z.object({
 
   TELEGRAM_BOT_TOKEN: z.string().default(""),
   TELEGRAM_WEBHOOK_SECRET: z.string().default(""),
+  // The realtor's own Telegram chat id: messages from it go to the
+  // showing-booking agent instead of being treated as a lead. Send /whoami to
+  // the bot to find it. Comma-separate several ids if needed.
+  REALTOR_TELEGRAM_CHAT_ID: z.string().default(""),
+
+  // --- Showing-booking agent (Realm/PropTx -> BrokerBay browser automation) ---
+  // mock = in-memory BrokerBay (dev/tests), live = real browser session.
+  BROKERBAY_MODE: z.enum(["mock", "live"]).default("mock"),
+  PROPTX_LOGIN_URL: z.string().default("https://myprofile.torontomls.net/login"),
+  PROPTX_USER_ID: z.string().default(""),
+  PROPTX_PIN: z.string().default(""),
+  BROKERBAY_URL: z.string().default("https://app.brokerbay.com"),
+  // Optional JSON overriding the default locators (see src/channels/brokerbay/live.ts).
+  BROKERBAY_SELECTORS_JSON: z.string().default(""),
+  BROWSER_EXECUTABLE_PATH: z.string().default(""),
+  BROWSER_PROFILE_DIR: z.string().default("./data/browser"),
+  BROWSER_HEADLESS: z.enum(["true", "false"]).default("true"),
+  SHOWING_DEFAULT_DURATION_MIN: z.coerce.number().int().min(15).max(120).default(30),
+  // confirm = propose the plan and wait for a "yes" before submitting requests,
+  // auto = submit as soon as the plan is built.
+  SHOWING_AGENT_BOOKING: z.enum(["confirm", "auto"]).default("confirm"),
   ELEVENLABS_API_KEY: z.string().default(""),
   ELEVENLABS_AGENT_ID: z.string().default(""),
   ELEVENLABS_NURTURE_AGENT_ID: z.string().default(""),
@@ -81,6 +102,8 @@ export type Config = z.infer<typeof envSchema> & {
   mlsEnabled: boolean;
   voiceEnabled: boolean;
   highLevelEnabled: boolean;
+  brokerbayLive: boolean;
+  realtorTelegramChatIds: string[];
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -108,6 +131,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       c.ELEVENLABS_PHONE_NUMBER_ID,
     ),
     highLevelEnabled: Boolean(c.HIGHLEVEL_API_TOKEN && c.HIGHLEVEL_LOCATION_ID),
+    brokerbayLive: c.BROKERBAY_MODE === "live",
+    realtorTelegramChatIds: c.REALTOR_TELEGRAM_CHAT_ID.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
   };
 }
 

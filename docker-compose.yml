@@ -11,6 +11,9 @@ services:
         condition: service_healthy
     expose:
       - "3000"
+    volumes:
+      # Persistent Chromium profile so the PropTx/BrokerBay login survives restarts.
+      - browser_profile:/app/data/browser
 
   db:
     image: postgres:16-alpine
@@ -43,5 +46,6 @@ services:
 
 volumes:
   pgdata:
+  browser_profile:
   caddy_data:
   caddy_config:

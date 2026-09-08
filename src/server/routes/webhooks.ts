@@ -4,6 +4,8 @@ import { config } from "../../config.js";
 import { normalizeBoosendWebhook } from "../../channels/boosend/inbound.js";
 import { normalizeTelegramUpdate } from "../../channels/telegram/inbound.js";
 import { ingestInbound, resolveLead } from "../../channels/ingest.js";
+import { sendTelegramMessage } from "../../channels/telegram/client.js";
+import { telegramChatKey } from "../../showing-agent/store.js";
 import { db, schema } from "../../db/client.js";
 import { enqueue } from "../../jobs/queue.js";
 import { eq } from "drizzle-orm";
@@ -90,6 +92,28 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
 
     const normalized = normalizeTelegramUpdate(req.body);
     if (!normalized) return reply.send({ ok: true, ignored: true });
+
+    // Lets the realtor discover their chat id for REALTOR_TELEGRAM_CHAT_ID.
+    if (/^\/whoami\b/i.test(normalized.text)) {
+      await sendTelegramMessage(normalized.chatId, `Your Telegram chat id is ${normalized.chatId}.`).catch(() => {});
+      return reply.send({ ok: true, whoami: true });
+    }
+
+    // The realtor's own chat talks to the showing-booking agent, not the lead assistant.
+    if (c.realtorTelegramChatIds.includes(normalized.chatId)) {
+      const chatKey = telegramChatKey(normalized.chatId);
+      const text = normalized.text.replace(/^\/start\b\s*/i, "").trim();
+      if (!text) {
+        await sendTelegramMessage(normalized.chatId, `Hi ${c.REALTOR_NAME} — send me listings (MLS numbers or addresses) and a day/time and I'll book the showings in BrokerBay.`).catch(() => {});
+        return reply.send({ ok: true, operator: true });
+      }
+      await enqueue({
+        type: "showing-agent-turn",
+        payload: { chatKey, text, telegramMessageId: normalized.messageId },
+        dedupeKey: `showing-agent-turn:${chatKey}:${normalized.messageId}`,
+      });
+      return reply.send({ ok: true, operator: true });
+    }
 
     const result = await ingestInbound({
       channel: "telegram",

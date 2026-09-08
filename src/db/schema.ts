@@ -282,6 +282,56 @@ export const listingMatches = pgTable(
   (t) => [uniqueIndex("listing_matches_lead_listing_unique").on(t.leadId, t.listingKey)],
 );
 
+// The realtor's own chat with the showing-booking agent (Telegram / dashboard /
+// CLI). Each row is one Claude message (user, assistant, or tool results) stored
+// as the raw content blocks so tool_use / tool_result pairs round-trip intact.
+export const operatorMessages = pgTable(
+  "operator_messages",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    chatKey: text("chat_key").notNull(), // telegram:<chat id> | dashboard | cli
+    role: text("role").notNull(), // user|assistant
+    content: jsonb("content").$type<unknown>().notNull(),
+    // Human-readable text for the dashboard/timeline (null for tool-only turns).
+    text: text("text"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("operator_messages_chat_created_idx").on(t.chatKey, t.createdAt)],
+);
+
+// Showings the realtor asked the agent to book in BrokerBay (buyer side).
+export const showingRequests = pgTable(
+  "showing_requests",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    chatKey: text("chat_key"),
+    batchId: uuid("batch_id"), // groups the stops of one back-to-back plan
+    stopIndex: integer("stop_index"),
+    propertyAddress: text("property_address").notNull(),
+    mlsNumber: text("mls_number"),
+    listingRef: text("listing_ref"), // BrokerBay listing id/url when known
+    clientName: text("client_name"),
+    leadId: uuid("lead_id").references(() => leads.id, { onDelete: "set null" }),
+    startsAt: timestamp("starts_at", { withTimezone: true }).notNull(),
+    endsAt: timestamp("ends_at", { withTimezone: true }).notNull(),
+    travelMinutesFromPrev: integer("travel_minutes_from_prev"),
+    note: text("note"),
+    // planned|requested|confirmed|declined|cancelled|failed
+    status: text("status").notNull().default("planned"),
+    brokerbayRef: text("brokerbay_ref"), // confirmation/request id from BrokerBay
+    lockboxCode: text("lockbox_code"),
+    instructions: text("instructions"),
+    gcalEventId: text("gcal_event_id"),
+    error: text("error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("showing_requests_starts_idx").on(t.startsAt),
+    index("showing_requests_batch_idx").on(t.batchId),
+  ],
+);
+
 export const jobs = pgTable(
   "jobs",
   {
@@ -391,5 +441,7 @@ export type ChannelIdentity = typeof channelIdentities.$inferSelect;
 export type LeadSubmission = typeof leadSubmissions.$inferSelect;
 export type Message = typeof messages.$inferSelect;
 export type Showing = typeof showings.$inferSelect;
+export type ShowingRequest = typeof showingRequests.$inferSelect;
+export type OperatorMessage = typeof operatorMessages.$inferSelect;
 export type Offer = typeof offers.$inferSelect;
 export type Job = typeof jobs.$inferSelect;

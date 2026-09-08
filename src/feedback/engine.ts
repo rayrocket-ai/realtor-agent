@@ -1,8 +1,10 @@
-import { and, eq, gte, lte } from "drizzle-orm";
+import { and, eq, gte, inArray, lte } from "drizzle-orm";
 import { db, schema } from "../db/client.js";
 import { enqueue } from "../jobs/queue.js";
+import { config } from "../config.js";
 import type { BrokerBayEvent } from "../channels/brokerbay/parse.js";
 import type { Lead, Listing } from "../db/schema.js";
+import { notifyOperatorChats } from "../showing-agent/outbound.js";
 
 const FEEDBACK_DELAY_MS = 4 * 60 * 60 * 1000; // ask 4h after the showing
 const MATCH_WINDOW_MS = 3 * 60 * 60 * 1000;
@@ -103,6 +105,10 @@ export async function ingestBrokerBayEvent(ev: BrokerBayEvent): Promise<string> 
     return `listing showing recorded (${status}) for ${listing.propertyAddress}`;
   }
 
+  // Showings the showing-booking agent requested in BrokerBay.
+  const synced = await syncShowingRequest(ev);
+  if (synced) return synced;
+
   // Buyer side: enrich an existing showing with lockbox/instructions/status.
   const candidates = ev.startsAt
     ? await d.query.showings.findMany({
@@ -144,4 +150,57 @@ export async function ingestBrokerBayEvent(ev: BrokerBayEvent): Promise<string> 
     });
   }
   return `buyer showing enriched: ${target.propertyAddress} (${ev.kind})`;
+}
+
+const fmtWhen = (d: Date) =>
+  new Intl.DateTimeFormat("en-CA", { timeZone: config().TZ, weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(d);
+
+/** Match a BrokerBay email to a showing_requests row and keep it (and Ray) up to date. */
+async function syncShowingRequest(ev: BrokerBayEvent): Promise<string | null> {
+  if (!ev.address) return null;
+  const d = db();
+  const rows = ev.startsAt
+    ? await d.query.showingRequests.findMany({
+        where: and(
+          gte(schema.showingRequests.startsAt, new Date(ev.startsAt.getTime() - MATCH_WINDOW_MS)),
+          lte(schema.showingRequests.startsAt, new Date(ev.startsAt.getTime() + MATCH_WINDOW_MS)),
+        ),
+      })
+    : await d.query.showingRequests.findMany({
+        where: inArray(schema.showingRequests.status, ["requested", "confirmed"]),
+      });
+  const target = rows.find((r) => r.status !== "cancelled" && addressMatches(r.propertyAddress, ev.address!));
+  if (!target) return null;
+
+  const status =
+    ev.kind === "confirmed"
+      ? "confirmed"
+      : ev.kind === "declined"
+        ? "declined"
+        : ev.kind === "cancelled"
+          ? "cancelled"
+          : target.status;
+  await d
+    .update(schema.showingRequests)
+    .set({
+      status,
+      lockboxCode: ev.lockboxCode ?? target.lockboxCode,
+      instructions: ev.instructions ?? target.instructions,
+      startsAt: ev.kind === "rescheduled" && ev.startsAt ? ev.startsAt : target.startsAt,
+      endsAt:
+        ev.kind === "rescheduled" && ev.startsAt
+          ? new Date(ev.startsAt.getTime() + (target.endsAt.getTime() - target.startsAt.getTime()))
+          : target.endsAt,
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.showingRequests.id, target.id));
+
+  if (ev.kind !== "unknown" && ev.kind !== "requested") {
+    const lockbox = ev.lockboxCode ? ` Lockbox: ${ev.lockboxCode}.` : "";
+    const instr = ev.instructions ? ` ${ev.instructions}` : "";
+    await notifyOperatorChats(
+      `BrokerBay: ${target.propertyAddress} ${fmtWhen(target.startsAt)} — ${status.toUpperCase()}.${lockbox}${instr}`,
+    );
+  }
+  return `showing request ${target.id} synced (${status}) for ${target.propertyAddress}`;
 }

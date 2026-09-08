@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { db, pgPool, schema } from "../../db/client.js";
 import { config } from "../../config.js";
 import { approveOffer, rejectOffer } from "../../offers/approval.js";
@@ -16,6 +16,7 @@ import { requireDashboardSession } from "./dashboard-auth.js";
 import { activeBuyerProfiles } from "../../buyers/profile.js";
 import { recentMatchesByLead } from "../../listings/matcher.js";
 import { enqueue } from "../../jobs/queue.js";
+import { operatorTranscript } from "../../showing-agent/store.js";
 import type { BuyerRequirements, PropertyReaction } from "../../db/schema.js";
 
 function layout(title: string, body: string): string {
@@ -27,6 +28,7 @@ function layout(title: string, body: string): string {
     Approvals: "Review what Ali plans to send before it reaches a client.",
     Offers: "Prepare, review, and send offer communication with a human checkpoint.",
     Showings: "Track property appointments and their current booking state.",
+    "Showing Agent": "Text the assistant listings and a time; it books them in BrokerBay, back to back by distance.",
     Tours: "Coordinate multi-property days, timing, and itineraries.",
     "Listing feedback pipeline": "Turn every showing into structured seller feedback and follow-up.",
     "My Listings": "Manage active inventory and connect BrokerBay feedback workflows.",
@@ -75,7 +77,7 @@ function layout(title: string, body: string): string {
       <a class="nav-link" href="/admin/leads"><span class="nav-icon">◎</span>Leads</a><a class="nav-link" href="/admin/buyers"><span class="nav-icon">⌂</span>Buyers</a><a class="nav-link" href="/admin/social"><span class="nav-icon">↗</span>Social Media</a>
     </div>
     <div class="nav-group"><div class="nav-label">Transactions</div>
-      <a class="nav-link" href="/admin/offers"><span class="nav-icon">◇</span>Offers</a><a class="nav-link" href="/admin/showings"><span class="nav-icon">▣</span>Showings</a><a class="nav-link" href="/admin/tours"><span class="nav-icon">⌘</span>Tours</a><a class="nav-link" href="/admin/feedback"><span class="nav-icon">☆</span>Feedback</a><a class="nav-link" href="/admin/listings"><span class="nav-icon">⌂</span>My Listings</a>
+      <a class="nav-link" href="/admin/offers"><span class="nav-icon">◇</span>Offers</a><a class="nav-link" href="/admin/showings"><span class="nav-icon">▣</span>Showings</a><a class="nav-link" href="/admin/showing-agent"><span class="nav-icon">➤</span>Showing Agent</a><a class="nav-link" href="/admin/tours"><span class="nav-icon">⌘</span>Tours</a><a class="nav-link" href="/admin/feedback"><span class="nav-icon">☆</span>Feedback</a><a class="nav-link" href="/admin/listings"><span class="nav-icon">⌂</span>My Listings</a>
     </div>
     <div class="nav-group"><div class="nav-label">Intelligence</div>
       <a class="nav-link" href="/admin/activity"><span class="nav-icon">≡</span>Activity</a><a class="nav-link" href="/admin/voice"><span class="nav-icon">◉</span>Voice Agent</a><a class="nav-link" href="/admin/learning"><span class="nav-icon">✦</span>Learning</a>
@@ -825,6 +827,64 @@ export async function dashboardRoutes(app: FastifyInstance): Promise<void> {
       await db().update(schema.lessons).set({ active: !lesson.active }).where(eq(schema.lessons.id, lesson.id));
     }
     return reply.redirect("/admin/learning");
+  });
+
+  app.get("/showing-agent", async (_req, reply) => {
+    const c = config();
+    const d = db();
+    const [transcript, requests, pending] = await Promise.all([
+      operatorTranscript("dashboard", 40),
+      d.query.showingRequests.findMany({ orderBy: desc(schema.showingRequests.startsAt), limit: 50 }),
+      d.query.jobs.findMany({
+        where: and(eq(schema.jobs.type, "showing-agent-turn"), inArray(schema.jobs.status, ["pending", "running"])),
+        limit: 5,
+      }),
+    ]);
+    const working = pending.some((j) => (j.payload as { chatKey?: string }).chatKey === "dashboard");
+    const chat = transcript
+      .map((m) => `<div class="msg ${m.role === "user" ? "outbound" : "inbound"}"><span class="muted">${m.role === "user" ? esc(c.REALTOR_NAME) : "Assistant"} · ${fmt(m.createdAt)}</span><br>${esc(m.text ?? "")}</div>`)
+      .join("");
+    const table = `<table><tr><th>When</th><th>Property</th><th>Status</th><th>BrokerBay</th><th>Lockbox / notes</th></tr>
+      ${requests
+        .map(
+          (r) => `<tr><td>${fmt(r.startsAt)}</td>
+            <td>${esc(r.propertyAddress)}${r.mlsNumber ? ` <span class="muted">MLS ${esc(r.mlsNumber)}</span>` : ""}${r.travelMinutesFromPrev != null ? ` <span class="muted">· ${r.travelMinutesFromPrev} min drive</span>` : ""}</td>
+            <td><span class="pill ${esc(r.status)}">${esc(r.status)}</span></td>
+            <td class="muted">${esc(r.brokerbayRef ?? "")}</td>
+            <td class="muted">${esc([r.lockboxCode ? `lockbox ${r.lockboxCode}` : "", r.instructions ?? "", r.error ?? ""].filter(Boolean).join(" · ").slice(0, 160))}</td></tr>`,
+        )
+        .join("")}
+      </table>${requests.length === 0 ? '<p class="muted">No showing requests yet.</p>' : ""}`;
+    const modeNote = c.brokerbayLive
+      ? "BrokerBay: <strong>live</strong> (real requests)"
+      : "BrokerBay: <strong>mock</strong> — nothing is sent to BrokerBay; set BROKERBAY_MODE=live after calibrating with <code>npm run brokerbay:probe</code>";
+    const body = `${working ? '<meta http-equiv="refresh" content="4"><p class="outcome">Working on it… this page refreshes every few seconds.</p>' : ""}
+      <p class="muted">${modeNote} · Booking mode: <strong>${esc(c.SHOWING_AGENT_BOOKING)}</strong> · Also reachable on Telegram from chat id(s) ${esc(c.realtorTelegramChatIds.join(", ") || "(none set — send /whoami to the bot)")}.</p>
+      <div style="max-width:820px">${chat || '<p class="muted">Say something like: <em>book N1234567 and 12 Main St Saturday afternoon</em></p>'}</div>
+      <form method="post" action="/admin/showing-agent" style="max-width:820px">
+        <textarea name="text" placeholder="e.g. book C5555555, 44 King St W and 9 Bay St this Saturday from 1pm" required ${working ? "disabled" : ""}></textarea>
+        <button class="btn approve" type="submit" ${working ? "disabled" : ""}>Send</button>
+        <button class="btn neutral" type="submit" formaction="/admin/showing-agent/reset">Clear conversation</button>
+      </form>
+      <h2>Showing requests</h2>${table}`;
+    reply.type("text/html");
+    return layout("Showing Agent", body);
+  });
+
+  app.post<{ Body: { text?: string } }>("/showing-agent", async (req, reply) => {
+    const text = (req.body?.text ?? "").trim();
+    if (text) {
+      await enqueue({
+        type: "showing-agent-turn",
+        payload: { chatKey: "dashboard", text },
+      });
+    }
+    return reply.redirect("/admin/showing-agent");
+  });
+
+  app.post("/showing-agent/reset", async (_req, reply) => {
+    await db().delete(schema.operatorMessages).where(eq(schema.operatorMessages.chatKey, "dashboard"));
+    return reply.redirect("/admin/showing-agent");
   });
 
   app.get("/showings", async (_req, reply) => {

@@ -14,7 +14,9 @@
     "auth:google": "tsx src/cli/google-auth.ts",
     "send-test": "tsx src/cli/send-test.ts",
     "audit": "tsx src/cli/audit.ts",
-    "telegram:setup": "tsx src/cli/telegram-setup.ts"
+    "telegram:setup": "tsx src/cli/telegram-setup.ts",
+    "showing-agent": "tsx src/cli/showing-agent.ts",
+    "brokerbay:probe": "tsx src/cli/brokerbay-probe.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.115.0",
@@ -25,6 +27,7 @@
     "fastify": "^5.11.0",
     "googleapis": "^173.0.0",
     "pg": "^8.22.0",
+    "playwright-core": "^1.63.0",
     "zod": "^3.24.1"
   },
   "devDependencies": {
