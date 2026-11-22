@@ -38,26 +38,41 @@ const envSchema = z.object({
 
   TELEGRAM_BOT_TOKEN: z.string().default(""),
   TELEGRAM_WEBHOOK_SECRET: z.string().default(""),
-  // The realtor's own Telegram chat id: messages from it go to the
-  // showing-booking agent instead of being treated as a lead. Send /whoami to
-  // the bot to find it. Comma-separate several ids if needed.
-  REALTOR_TELEGRAM_CHAT_ID: z.string().default(""),
+  // --- Showing bot (@showing_ray_bot): Ray's own Telegram bot, separate from the lead bot ---
+  SHOWING_BOT_TOKEN: z.string().default(""),
+  // poll = long-polling (works on a laptop, no public URL); webhook = server with HTTPS.
+  SHOWING_BOT_TRANSPORT: z.enum(["poll", "webhook"]).default("poll"),
+  SHOWING_BOT_WEBHOOK_SECRET: z.string().default(""),
+  // Telegram user ids allowed to use the showing bot (comma-separated). Send /whoami to the bot to see yours.
+  ALLOWED_TELEGRAM_USER_IDS: z.string().default(""),
 
-  // --- Showing-booking agent (Realm/PropTx -> BrokerBay browser automation) ---
+  // --- BrokerBay (Honeywell/Supra SSO login, done by hand once with `npm run brokerbay:login`) ---
   // mock = in-memory BrokerBay (dev/tests), live = real browser session.
   BROKERBAY_MODE: z.enum(["mock", "live"]).default("mock"),
-  PROPTX_LOGIN_URL: z.string().default("https://myprofile.torontomls.net/login"),
-  PROPTX_USER_ID: z.string().default(""),
-  PROPTX_PIN: z.string().default(""),
   BROKERBAY_URL: z.string().default("https://app.brokerbay.com"),
-  // Optional JSON overriding the default locators (see src/channels/brokerbay/live.ts).
+  // Saved login (storage state), discovery recordings, and failure screenshots live here.
+  BROKERBAY_DATA_DIR: z.string().default("./data/brokerbay"),
+  // Hosts treated as BrokerBay's own API when analysing a discovery recording.
+  BROKERBAY_API_HOSTS: z.string().default("brokerbay.com,brokerbay.ca"),
+  // URL pattern that means "we were sent to a sign-in page" (session expired).
+  BROKERBAY_LOGIN_URL_PATTERN: z
+    .string()
+    .default("login|signin|sign-in|sso|oauth|authorize|honeywell|okta|microsoftonline|b2clogin|auth0"),
+  // Optional JSON overriding the UI-fallback locators (see src/channels/brokerbay/live.ts).
   BROKERBAY_SELECTORS_JSON: z.string().default(""),
+  // How BrokerBay should notify about a booking request: leave empty to keep BrokerBay's default.
+  BROKERBAY_NOTIFY: z.string().default(""),
+  // Browser: an explicit executable, or a Playwright channel ("chrome" uses the Mac's Google Chrome).
   BROWSER_EXECUTABLE_PATH: z.string().default(""),
-  BROWSER_PROFILE_DIR: z.string().default("./data/browser"),
+  BROWSER_CHANNEL: z.string().default(""),
   BROWSER_HEADLESS: z.enum(["true", "false"]).default("true"),
-  SHOWING_DEFAULT_DURATION_MIN: z.coerce.number().int().min(15).max(120).default(30),
-  // confirm = propose the plan and wait for a "yes" before submitting requests,
-  // auto = submit as soon as the plan is built.
+
+  // --- Showing scheduling rules ---
+  SHOWING_DEFAULT_DURATION_MIN: z.coerce.number().int().min(15).max(60).default(30),
+  SHOWING_MIN_DURATION_MIN: z.coerce.number().int().min(5).max(60).default(15),
+  SHOWING_MAX_DURATION_MIN: z.coerce.number().int().min(15).max(120).default(30),
+  SHOWING_BUFFER_MIN: z.coerce.number().int().min(0).max(60).default(5),
+  // confirm = Ray confirms every booking (button or "yes"); auto = book as soon as the plan is built.
   SHOWING_AGENT_BOOKING: z.enum(["confirm", "auto"]).default("confirm"),
   ELEVENLABS_API_KEY: z.string().default(""),
   ELEVENLABS_AGENT_ID: z.string().default(""),
@@ -103,7 +118,8 @@ export type Config = z.infer<typeof envSchema> & {
   voiceEnabled: boolean;
   highLevelEnabled: boolean;
   brokerbayLive: boolean;
-  realtorTelegramChatIds: string[];
+  showingBotEnabled: boolean;
+  allowedTelegramUserIds: string[];
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -132,7 +148,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ),
     highLevelEnabled: Boolean(c.HIGHLEVEL_API_TOKEN && c.HIGHLEVEL_LOCATION_ID),
     brokerbayLive: c.BROKERBAY_MODE === "live",
-    realtorTelegramChatIds: c.REALTOR_TELEGRAM_CHAT_ID.split(",")
+    showingBotEnabled: Boolean(c.SHOWING_BOT_TOKEN),
+    allowedTelegramUserIds: c.ALLOWED_TELEGRAM_USER_IDS.split(",")
       .map((s) => s.trim())
       .filter(Boolean),
   };

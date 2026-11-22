@@ -4,3 +4,6 @@ dist/
 *.log
 backups/
 data/
+*.har
+trace*.zip
+.env.showing-bot

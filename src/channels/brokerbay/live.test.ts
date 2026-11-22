@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { inferSlotLength, loadSelectors, parseClockMinutes, slotsToWindows, DEFAULT_SELECTORS } from "./live.js";
-import { parseNoticeMinutes } from "./client.js";
+import { parseMaxDurationMinutes, parseNoticeMinutes } from "./client.js";
 
 describe("parseClockMinutes", () => {
   it("handles 12h and 24h labels", () => {
@@ -48,5 +48,13 @@ describe("parseNoticeMinutes", () => {
     expect(parseNoticeMinutes("Please give 2 hr notice")).toBe(120);
     expect(parseNoticeMinutes("1 day notice")).toBe(1440);
     expect(parseNoticeMinutes("Lockbox, go and show")).toBeNull();
+  });
+});
+
+describe("parseMaxDurationMinutes", () => {
+  it("reads a listing's maximum showing length", () => {
+    expect(parseMaxDurationMinutes("Max showing duration: 45 min")).toBe(45);
+    expect(parseMaxDurationMinutes("Showings are limited to 1 hour")).toBe(60);
+    expect(parseMaxDurationMinutes("Lockbox, go and show")).toBeNull();
   });
 });

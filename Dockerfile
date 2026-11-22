@@ -9,9 +9,10 @@ RUN npm run build
 FROM node:22-alpine
 WORKDIR /app
 ENV NODE_ENV=production
-# Chromium for the showing-booking agent's BrokerBay session (BROKERBAY_MODE=live).
+# Chromium for the showing bot's BrokerBay session (BROKERBAY_MODE=live). Sign-in happens on a
+# computer with a screen (`npm run brokerbay:login`); copy data/brokerbay/state.json to the server.
 RUN apk add --no-cache chromium nss freetype harfbuzz ca-certificates ttf-freefont \
-  && mkdir -p /app/data/browser
+  && mkdir -p /app/data/brokerbay
 ENV BROWSER_EXECUTABLE_PATH=/usr/bin/chromium-browser
 COPY package.json package-lock.json* ./
 RUN npm ci --omit=dev

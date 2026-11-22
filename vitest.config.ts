@@ -12,6 +12,7 @@ export default defineConfig({
       APPROVAL_TOKEN_SECRET: "test-secret-test-secret",
       REALTOR_NAME: "Ray",
       TZ: "America/Toronto",
+      ALLOWED_TELEGRAM_USER_IDS: "111",
     },
   },
 });

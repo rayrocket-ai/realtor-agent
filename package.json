@@ -16,7 +16,10 @@
     "audit": "tsx src/cli/audit.ts",
     "telegram:setup": "tsx src/cli/telegram-setup.ts",
     "showing-agent": "tsx src/cli/showing-agent.ts",
-    "brokerbay:probe": "tsx src/cli/brokerbay-probe.ts"
+    "showing-bot": "tsx src/showing-bot.ts",
+    "brokerbay:login": "tsx src/cli/brokerbay-login.ts",
+    "brokerbay:record": "tsx src/cli/brokerbay-record.ts",
+    "brokerbay:analyze": "tsx src/cli/brokerbay-analyze.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.115.0",

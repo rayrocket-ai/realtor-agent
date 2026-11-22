@@ -8,7 +8,8 @@ import { morningBriefingHandler } from "./morning-briefing.js";
 import { refreshBuyerProfilesHandler, buyerWeeklyUpdateHandler } from "./buyer-profiles.js";
 import { leadReactivationHandler } from "./lead-reactivation.js";
 import { listingMatcherHandler } from "./listing-matcher.js";
-import { showingAgentTurnHandler } from "./showing-agent.js";
+import { showingAgentTurnHandler, operatorActionHandler } from "./showing-agent.js";
+import { brokerbayStatusSyncHandler } from "./brokerbay-status-sync.js";
 
 export type JobHandler = (payload: Record<string, unknown>) => Promise<void>;
 
@@ -26,4 +27,6 @@ export const handlers: Record<string, JobHandler> = {
   "lead-reactivation": leadReactivationHandler,
   "listing-matcher": listingMatcherHandler,
   "showing-agent-turn": showingAgentTurnHandler,
+  "operator-action": operatorActionHandler,
+  "brokerbay-status-sync": brokerbayStatusSyncHandler,
 };

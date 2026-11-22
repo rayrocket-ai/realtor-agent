@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSchedule,
+  clampDuration,
   nearestAllowedStarts,
   nextAllowedStart,
   renderSchedule,
@@ -82,9 +83,9 @@ describe("buildSchedule", () => {
     }
   });
 
-  it("defers a stop to the end of the day when its natural slot is taken", () => {
-    // B (nearest to office) is booked 14:00-15:30 by someone else.
-    const busyB: StopInput = { key: "B", address: "B", blocked: [{ start: T(14), end: T(15, 30) }] };
+  it("moves a stop later in the day when its natural slot is taken", () => {
+    // B is booked 13:30-15:30 by someone else, so it can't open the tour at 14:00 (or ±30).
+    const busyB: StopInput = { key: "B", address: "B", blocked: [{ start: T(13, 30), end: T(15, 30) }] };
     const r = buildSchedule({
       stops: [stops[0]!, busyB, stops[2]!],
       matrixMinutes: matrix,
@@ -94,6 +95,42 @@ describe("buildSchedule", () => {
     expect(r.unplaced).toEqual([]);
     const b = r.legs.find((l) => l.stop.key === "B")!;
     expect(b.startsAt.getTime()).toBeGreaterThanOrEqual(T(15, 30).getTime());
+  });
+
+  it("starts the first showing at the requested time, not after the drive", () => {
+    const r = buildSchedule({ stops: [stops[0]!], matrixMinutes: matrix, windowStart: T(14), durationMin: 30 });
+    expect(r.legs[0]!.startsAt.getTime()).toBe(T(14).getTime());
+  });
+
+  it("tries +30, then -30, then +60 around a taken requested time", () => {
+    const one = (blocked: Array<[number, number, number, number]>) =>
+      buildSchedule({
+        stops: [{ key: "X", address: "X", blocked: blocked.map(([h1, m1, h2, m2]) => ({ start: T(h1, m1), end: T(h2, m2) })) }],
+        matrixMinutes: [
+          [0, 10],
+          [10, 0],
+        ],
+        windowStart: T(14),
+        durationMin: 30,
+      }).legs[0]!.startsAt.toISOString().slice(11, 16);
+    expect(one([[14, 0, 14, 30]])).toBe("14:30"); // +30
+    expect(one([[14, 0, 15, 0]])).toBe("13:30"); // -30
+    expect(one([[13, 30, 15, 0]])).toBe("15:00"); // +60
+    expect(one([[13, 0, 15, 15]])).toBe("15:15"); // then the next open slot
+  });
+
+  it("never schedules before notBefore", () => {
+    const r = buildSchedule({
+      stops: [{ key: "X", address: "X", blocked: [{ start: T(14), end: T(15) }] }],
+      matrixMinutes: [
+        [0, 10],
+        [10, 0],
+      ],
+      windowStart: T(14),
+      durationMin: 30,
+      notBefore: T(14),
+    });
+    expect(r.legs[0]!.startsAt.toISOString().slice(11, 16)).toBe("15:00");
   });
 
   it("honours per-stop notice requirements", () => {
@@ -164,5 +201,16 @@ describe("renderSchedule", () => {
     expect(text).toContain("1. A");
     expect(text).toContain("✗ Z");
     expect(text).toContain("Open times:");
+  });
+});
+
+describe("clampDuration", () => {
+  const rules = { defaultMin: 30, minMin: 15, maxMin: 30 };
+  it("keeps 15-30 minutes and respects the listing maximum", () => {
+    expect(clampDuration(undefined, rules)).toBe(30);
+    expect(clampDuration(45, rules)).toBe(30);
+    expect(clampDuration(10, rules)).toBe(15);
+    expect(clampDuration(30, { ...rules, listingMaxMin: 20 })).toBe(20);
+    expect(clampDuration(30, { ...rules, listingMaxMin: 10 })).toBe(10);
   });
 });

@@ -36,8 +36,10 @@ export interface ScheduleInput {
   /** Latest time the last showing may end. */
   windowEnd?: Date;
   durationMin: number;
-  /** Buffer on top of drive time between stops. */
+  /** Buffer on top of drive time between stops (default 5). */
   padMin?: number;
+  /** Nothing may start before this (e.g. now). */
+  notBefore?: Date;
   /** Slot granularity in minutes (BrokerBay uses 15). */
   slotMin?: number;
 }
@@ -47,7 +49,10 @@ export interface ScheduledStop {
   startsAt: Date;
   endsAt: Date;
   travelMinutesFromPrev: number;
-  /** Minutes the start was pushed past the earliest feasible arrival to satisfy availability. */
+  /**
+   * Minutes between the earliest possible start and the chosen start. For the
+   * first stop that is the requested time, so it can be negative (moved earlier).
+   */
   waitMinutes: number;
   /** True when this stop was moved to the end of the day because its natural slot was unavailable. */
   deferred: boolean;
@@ -67,7 +72,9 @@ export interface ScheduleResult {
   totalDriveMinutes: number;
 }
 
-const DEFAULT_PAD_MIN = 10;
+const DEFAULT_PAD_MIN = 5;
+/** Order to try around a requested time when it is taken: as asked, +30, −30, +60 minutes. */
+export const PREFERRED_OFFSETS_MIN = [0, 30, -30, 60];
 const DEFAULT_SLOT_MIN = 15;
 const FALLBACK_DRIVE_MIN = 25;
 const MAX_LOOKAHEAD_HOURS = 14;
@@ -139,6 +146,42 @@ export function nearestAllowedStarts(
   return out.slice(0, count).map((o) => new Date(o.t));
 }
 
+function laterOf(a?: Date, b?: Date): Date | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return a.getTime() >= b.getTime() ? a : b;
+}
+
+/**
+ * Start for a requested time: try it as asked, then +30, −30, +60 minutes
+ * (Ray's rule), then the next open slot after the requested time.
+ */
+export function preferredStart(
+  stop: StopInput,
+  requested: Date,
+  durationMin: number,
+  opts: { slotMin?: number; notBefore?: Date; notAfterEnd?: Date } = {},
+): Date | null {
+  for (const off of PREFERRED_OFFSETS_MIN) {
+    const cand = new Date(requested.getTime() + off * 60_000);
+    if (opts.notBefore && cand.getTime() < opts.notBefore.getTime()) continue;
+    if (opts.notAfterEnd && cand.getTime() + durationMin * 60_000 > opts.notAfterEnd.getTime()) continue;
+    if (slotAllowed(stop, cand, durationMin)) return cand;
+  }
+  const from = opts.notBefore && opts.notBefore.getTime() > requested.getTime() ? opts.notBefore : requested;
+  return nextAllowedStart(stop, from, durationMin, { slotMin: opts.slotMin, notAfterEnd: opts.notAfterEnd });
+}
+
+/** Clamp a showing length to 15–30 min (configurable) and to the listing's own maximum. */
+export function clampDuration(
+  requested: number | null | undefined,
+  rules: { defaultMin: number; minMin: number; maxMin: number; listingMaxMin?: number | null },
+): number {
+  const want = requested && requested > 0 ? requested : rules.defaultMin;
+  const cap = Math.min(rules.maxMin, rules.listingMaxMin ?? rules.maxMin);
+  return Math.max(Math.min(want, cap), Math.min(rules.minMin, cap));
+}
+
 function permutations<T>(items: T[]): T[][] {
   if (items.length <= 1) return [items];
   const out: T[][] = [];
@@ -184,9 +227,17 @@ function assignTimes(input: ScheduleInput, order: number[]): ScheduleResult {
     const stop = input.stops[idx - 1]!;
     const dur = stop.durationMin ?? input.durationMin;
     const travel = minutes(input.matrixMinutes, prev, idx);
-    const arrive = new Date(cursor.getTime() + (legs.length === 0 ? travel : travel + pad) * 60_000);
-    const earliest = ceilToSlot(arrive, slotMin);
-    const start = nextAllowedStart(stop, earliest, dur, { slotMin, notAfterEnd: input.windowEnd });
+    let earliest: Date;
+    let start: Date | null;
+    if (legs.length === 0) {
+      // The first showing is at the requested time (driving there happens before it).
+      earliest = ceilToSlot(input.windowStart, slotMin);
+      start = preferredStart(stop, earliest, dur, { slotMin, notBefore: input.notBefore, notAfterEnd: input.windowEnd });
+    } else {
+      const arrive = new Date(cursor.getTime() + (travel + pad) * 60_000);
+      earliest = ceilToSlot(arrive, slotMin);
+      start = nextAllowedStart(stop, earliest, dur, { slotMin, notAfterEnd: input.windowEnd });
+    }
     if (!start) return false;
     const endsAt = new Date(start.getTime() + dur * 60_000);
     legs.push({
@@ -215,7 +266,10 @@ function assignTimes(input: ScheduleInput, order: number[]): ScheduleResult {
       reason: input.windowEnd
         ? `no open slot between ${anchor.toISOString()} and the end of your window`
         : `no open slot after ${anchor.toISOString()}`,
-      alternatives: nearestAllowedStarts(stop, anchor, dur, { slotMin, notBefore: stop.earliestStart }),
+      alternatives: nearestAllowedStarts(stop, anchor, dur, {
+        slotMin,
+        notBefore: laterOf(stop.earliestStart, input.notBefore),
+      }),
     });
   }
 
@@ -273,7 +327,8 @@ export function renderSchedule(
   r.legs.forEach((leg, i) => {
     const from = i === 0 ? `from ${opts.originLabel ?? "office"}` : "drive";
     const extra = [
-      leg.waitMinutes >= 15 ? `waits ${leg.waitMinutes} min for an open slot` : null,
+      leg.waitMinutes >= 15 ? `${i === 0 ? "starts" : "waits"} ${leg.waitMinutes} min later for an open slot` : null,
+      leg.waitMinutes < 0 ? `starts ${-leg.waitMinutes} min earlier than asked (that time was taken)` : null,
       leg.deferred ? "moved to end (earlier slot was taken)" : null,
     ]
       .filter(Boolean)

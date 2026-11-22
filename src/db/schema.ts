@@ -305,7 +305,8 @@ export const showingRequests = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     chatKey: text("chat_key"),
-    batchId: uuid("batch_id"), // groups the stops of one back-to-back plan
+    batchId: uuid("batch_id"), // legacy grouping (0008); new plans use tourId
+    tourId: uuid("tour_id"),
     stopIndex: integer("stop_index"),
     propertyAddress: text("property_address").notNull(),
     mlsNumber: text("mls_number"),
@@ -329,7 +330,84 @@ export const showingRequests = pgTable(
   (t) => [
     index("showing_requests_starts_idx").on(t.startsAt),
     index("showing_requests_batch_idx").on(t.batchId),
+    index("showing_requests_tour_idx").on(t.tourId),
   ],
+);
+
+// One back-to-back showing outing planned by the showing bot (buyer side).
+export const showingTours = pgTable(
+  "showing_tours",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    chatKey: text("chat_key"),
+    clientName: text("client_name"),
+    tourDate: text("tour_date").notNull(), // YYYY-MM-DD, office timezone
+    origin: text("origin"),
+    windowStart: timestamp("window_start", { withTimezone: true }).notNull(),
+    windowEnd: timestamp("window_end", { withTimezone: true }),
+    // planned|proposed|booking|booked|partially_booked|failed|cancelled
+    status: text("status").notNull().default("planned"),
+    brokerbayTourRef: text("brokerbay_tour_ref"),
+    totalDriveMinutes: integer("total_drive_minutes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("showing_tours_date_idx").on(t.tourDate)],
+);
+
+// Listing facts gathered for showings (PropTx MLS feed + BrokerBay listing page).
+// A cache for summaries and scheduling rules; the MLS stays the source of truth.
+export const brokerbayListings = pgTable("brokerbay_listings", {
+  ref: text("ref").primaryKey(), // BrokerBay listing id/url (or mock ref)
+  mlsNumber: text("mls_number"),
+  address: text("address").notNull(),
+  listPrice: integer("list_price"),
+  yearBuilt: integer("year_built"),
+  approximateAge: text("approximate_age"),
+  size: text("size"),
+  bedrooms: text("bedrooms"),
+  bathrooms: text("bathrooms"),
+  propertyType: text("property_type"),
+  listingAgent: text("listing_agent"),
+  listingAgentPhone: text("listing_agent_phone"),
+  listingOffice: text("listing_office"),
+  showingInstructions: text("showing_instructions"),
+  accessInstructions: text("access_instructions"),
+  noticeMinutes: integer("notice_minutes"),
+  maxDurationMin: integer("max_duration_min"),
+  autoConfirm: boolean("auto_confirm"),
+  restrictions: text("restrictions"),
+  raw: jsonb("raw").$type<Record<string, unknown>>().notNull().default({}),
+  fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// Every outward BrokerBay action the bot wants to take. The model can only
+// propose; a row runs only after Ray confirms it (button, dashboard, CLI, or a
+// "yes" sent after the proposal). Doubles as the audit log of outward actions.
+export const pendingActions = pgTable(
+  "pending_actions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    chatKey: text("chat_key").notNull(),
+    kind: text("kind").notNull(), // book_tour|cancel_showing|reschedule_showing
+    payload: jsonb("payload").$type<Record<string, unknown>>().notNull().default({}),
+    summary: text("summary").notNull(), // plain text, rendered by code
+    summaryHtml: text("summary_html"),
+    // proposed|confirmed|executing|done|failed|cancelled|expired|superseded
+    status: text("status").notNull().default("proposed"),
+    promptMessageRef: text("prompt_message_ref"), // e.g. Telegram message id carrying the buttons
+    proposedAt: timestamp("proposed_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    decidedAt: timestamp("decided_at", { withTimezone: true }),
+    decidedVia: text("decided_via"), // telegram_button|dashboard|cli|chat_reply|auto
+    decidedBy: text("decided_by"),
+    executedAt: timestamp("executed_at", { withTimezone: true }),
+    result: text("result"),
+    error: text("error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("pending_actions_chat_status_idx").on(t.chatKey, t.status)],
 );
 
 export const jobs = pgTable(
@@ -443,5 +521,8 @@ export type Message = typeof messages.$inferSelect;
 export type Showing = typeof showings.$inferSelect;
 export type ShowingRequest = typeof showingRequests.$inferSelect;
 export type OperatorMessage = typeof operatorMessages.$inferSelect;
+export type ShowingTour = typeof showingTours.$inferSelect;
+export type BrokerbayListingRow = typeof brokerbayListings.$inferSelect;
+export type PendingAction = typeof pendingActions.$inferSelect;
 export type Offer = typeof offers.$inferSelect;
 export type Job = typeof jobs.$inferSelect;

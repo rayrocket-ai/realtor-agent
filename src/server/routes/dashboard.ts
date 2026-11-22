@@ -16,7 +16,10 @@ import { requireDashboardSession } from "./dashboard-auth.js";
 import { activeBuyerProfiles } from "../../buyers/profile.js";
 import { recentMatchesByLead } from "../../listings/matcher.js";
 import { enqueue } from "../../jobs/queue.js";
-import { operatorTranscript } from "../../showing-agent/store.js";
+import { listingsByRefs, openActions, operatorTranscript, recentActions, recentTours, showingRequestsByTour } from "../../showing-agent/store.js";
+import { renderTourSummaryText } from "../../showings/summary.js";
+import { hasSavedLogin } from "../../channels/brokerbay/session.js";
+import { kickWorker } from "../../jobs/worker.js";
 import type { BuyerRequirements, PropertyReaction } from "../../db/schema.js";
 
 function layout(title: string, body: string): string {
@@ -832,43 +835,74 @@ export async function dashboardRoutes(app: FastifyInstance): Promise<void> {
   app.get("/showing-agent", async (_req, reply) => {
     const c = config();
     const d = db();
-    const [transcript, requests, pending] = await Promise.all([
+    const [transcript, open, actions, tours, pending] = await Promise.all([
       operatorTranscript("dashboard", 40),
-      d.query.showingRequests.findMany({ orderBy: desc(schema.showingRequests.startsAt), limit: 50 }),
+      openActions(),
+      recentActions(25),
+      recentTours(10),
       d.query.jobs.findMany({
-        where: and(eq(schema.jobs.type, "showing-agent-turn"), inArray(schema.jobs.status, ["pending", "running"])),
+        where: and(inArray(schema.jobs.type, ["showing-agent-turn", "operator-action"]), inArray(schema.jobs.status, ["pending", "running"])),
         limit: 5,
       }),
     ]);
-    const working = pending.some((j) => (j.payload as { chatKey?: string }).chatKey === "dashboard");
+    const working = pending.length > 0;
     const chat = transcript
-      .map((m) => `<div class="msg ${m.role === "user" ? "outbound" : "inbound"}"><span class="muted">${m.role === "user" ? esc(c.REALTOR_NAME) : "Assistant"} · ${fmt(m.createdAt)}</span><br>${esc(m.text ?? "")}</div>`)
+      .map((m) => `<div class="msg ${m.role === "user" ? "outbound" : "inbound"}"><span class="muted">${m.role === "user" ? esc(c.REALTOR_NAME) : "Showing bot"} · ${fmt(m.createdAt)}</span><br>${esc(m.text ?? "")}</div>`)
       .join("");
-    const table = `<table><tr><th>When</th><th>Property</th><th>Status</th><th>BrokerBay</th><th>Lockbox / notes</th></tr>
-      ${requests
+    const openCards = open
+      .map(
+        (a) => `<div class="card" style="margin:10px 0"><pre>${esc(a.summary)}</pre>
+          <p class="muted">${esc(a.kind)} · ${esc(a.status)} · proposed ${fmt(a.proposedAt)} · expires ${fmt(a.expiresAt)}</p>
+          <form class="inline" method="post" action="/admin/showing-agent/actions/${a.id}/confirm"><button class="btn approve" type="submit">${a.status === "confirmed" ? "Run again" : "Confirm"}</button></form>
+          <form class="inline" method="post" action="/admin/showing-agent/actions/${a.id}/cancel"><button class="btn reject" type="submit">Cancel</button></form></div>`,
+      )
+      .join("");
+    const tourBlocks: string[] = [];
+    for (const t of tours) {
+      const rows = await showingRequestsByTour(t.id);
+      if (!rows.length) continue;
+      const listings = await listingsByRefs(rows.map((r) => r.listingRef).filter((x): x is string => Boolean(x)));
+      tourBlocks.push(`<div class="card" style="margin:10px 0"><p><span class="pill ${esc(t.status)}">${esc(t.status)}</span></p><pre>${esc(renderTourSummaryText({ tour: t, rows, listings, timeZone: c.TZ }))}</pre></div>`);
+    }
+    const audit = `<table><tr><th>When</th><th>Action</th><th>Status</th><th>Decided</th><th>Result</th></tr>
+      ${actions
         .map(
-          (r) => `<tr><td>${fmt(r.startsAt)}</td>
-            <td>${esc(r.propertyAddress)}${r.mlsNumber ? ` <span class="muted">MLS ${esc(r.mlsNumber)}</span>` : ""}${r.travelMinutesFromPrev != null ? ` <span class="muted">· ${r.travelMinutesFromPrev} min drive</span>` : ""}</td>
-            <td><span class="pill ${esc(r.status)}">${esc(r.status)}</span></td>
-            <td class="muted">${esc(r.brokerbayRef ?? "")}</td>
-            <td class="muted">${esc([r.lockboxCode ? `lockbox ${r.lockboxCode}` : "", r.instructions ?? "", r.error ?? ""].filter(Boolean).join(" · ").slice(0, 160))}</td></tr>`,
+          (a) => `<tr><td>${fmt(a.createdAt)}</td><td>${esc(a.kind)}<br><span class="muted">${esc(a.summary.split("\n")[0] ?? "")}</span></td>
+            <td><span class="pill ${esc(a.status)}">${esc(a.status)}</span></td>
+            <td class="muted">${a.decidedVia ? `${esc(a.decidedVia)} ${fmt(a.decidedAt)}` : ""}</td>
+            <td class="muted">${esc((a.result ?? a.error ?? "").slice(0, 200))}</td></tr>`,
         )
-        .join("")}
-      </table>${requests.length === 0 ? '<p class="muted">No showing requests yet.</p>' : ""}`;
-    const modeNote = c.brokerbayLive
-      ? "BrokerBay: <strong>live</strong> (real requests)"
-      : "BrokerBay: <strong>mock</strong> — nothing is sent to BrokerBay; set BROKERBAY_MODE=live after calibrating with <code>npm run brokerbay:probe</code>";
+        .join("")}</table>`;
+    const status = [
+      c.brokerbayLive ? "BrokerBay: <strong>live</strong>" : "BrokerBay: <strong>mock</strong> (nothing is sent)",
+      c.brokerbayLive ? (hasSavedLogin() ? "login saved" : "<strong>no login saved — run npm run brokerbay:login</strong>") : null,
+      `booking: <strong>${esc(c.SHOWING_AGENT_BOOKING)}</strong>`,
+      c.showingBotEnabled ? `Telegram bot: ${esc(c.SHOWING_BOT_TRANSPORT)}, allowed ids ${esc(c.allowedTelegramUserIds.join(", ") || "none — send /whoami")}` : "Telegram bot: off (set SHOWING_BOT_TOKEN)",
+    ].filter(Boolean).join(" · ");
     const body = `${working ? '<meta http-equiv="refresh" content="4"><p class="outcome">Working on it… this page refreshes every few seconds.</p>' : ""}
-      <p class="muted">${modeNote} · Booking mode: <strong>${esc(c.SHOWING_AGENT_BOOKING)}</strong> · Also reachable on Telegram from chat id(s) ${esc(c.realtorTelegramChatIds.join(", ") || "(none set — send /whoami to the bot)")}.</p>
-      <div style="max-width:820px">${chat || '<p class="muted">Say something like: <em>book N1234567 and 12 Main St Saturday afternoon</em></p>'}</div>
+      <p class="muted">${status}</p>
+      ${open.length ? `<h2>Waiting for you</h2>${openCards}` : ""}
+      <div style="max-width:820px">${chat || '<p class="muted">Try: <em>N1234567 and 12 Main St Saturday from 1pm for the Smiths</em></p>'}</div>
       <form method="post" action="/admin/showing-agent" style="max-width:820px">
-        <textarea name="text" placeholder="e.g. book C5555555, 44 King St W and 9 Bay St this Saturday from 1pm" required ${working ? "disabled" : ""}></textarea>
+        <textarea name="text" placeholder="e.g. C5555555, 44 King St W and 9 Bay St this Saturday from 1pm for the Smiths" required ${working ? "disabled" : ""}></textarea>
         <button class="btn approve" type="submit" ${working ? "disabled" : ""}>Send</button>
-        <button class="btn neutral" type="submit" formaction="/admin/showing-agent/reset">Clear conversation</button>
+        <button class="btn neutral" type="submit" formaction="/admin/showing-agent/reset" formnovalidate>Clear conversation</button>
       </form>
-      <h2>Showing requests</h2>${table}`;
+      <h2>Tours</h2>${tourBlocks.join("") || '<p class="muted">No tours yet.</p>'}
+      <h2>Action log</h2>${audit}`;
     reply.type("text/html");
     return layout("Showing Agent", body);
+  });
+
+  app.post<{ Params: { id: string; decision: string } }>("/showing-agent/actions/:id/:decision", async (req, reply) => {
+    const decision = req.params.decision === "cancel" ? "cancel" : "confirm";
+    await enqueue({
+      type: "operator-action",
+      payload: { actionId: req.params.id, decision, via: "dashboard", by: config().ADMIN_USER },
+      dedupeKey: `operator-action:${req.params.id}`,
+    });
+    kickWorker();
+    return reply.redirect("/admin/showing-agent");
   });
 
   app.post<{ Body: { text?: string } }>("/showing-agent", async (req, reply) => {
@@ -878,6 +912,7 @@ export async function dashboardRoutes(app: FastifyInstance): Promise<void> {
         type: "showing-agent-turn",
         payload: { chatKey: "dashboard", text },
       });
+      kickWorker();
     }
     return reply.redirect("/admin/showing-agent");
   });

@@ -4,7 +4,7 @@ import { enqueue } from "../jobs/queue.js";
 import { config } from "../config.js";
 import type { BrokerBayEvent } from "../channels/brokerbay/parse.js";
 import type { Lead, Listing } from "../db/schema.js";
-import { notifyOperatorChats } from "../showing-agent/outbound.js";
+import { notifyOperators } from "../operator/channel.js";
 
 const FEEDBACK_DELAY_MS = 4 * 60 * 60 * 1000; // ask 4h after the showing
 const MATCH_WINDOW_MS = 3 * 60 * 60 * 1000;
@@ -169,7 +169,9 @@ async function syncShowingRequest(ev: BrokerBayEvent): Promise<string | null> {
     : await d.query.showingRequests.findMany({
         where: inArray(schema.showingRequests.status, ["requested", "confirmed"]),
       });
-  const target = rows.find((r) => r.status !== "cancelled" && addressMatches(r.propertyAddress, ev.address!));
+  const target = rows.find(
+    (r) => r.status !== "cancelled" && r.status !== "planned" && addressMatches(r.propertyAddress, ev.address!),
+  );
   if (!target) return null;
 
   const status =
@@ -198,7 +200,7 @@ async function syncShowingRequest(ev: BrokerBayEvent): Promise<string | null> {
   if (ev.kind !== "unknown" && ev.kind !== "requested") {
     const lockbox = ev.lockboxCode ? ` Lockbox: ${ev.lockboxCode}.` : "";
     const instr = ev.instructions ? ` ${ev.instructions}` : "";
-    await notifyOperatorChats(
+    await notifyOperators(
       `BrokerBay: ${target.propertyAddress} ${fmtWhen(target.startsAt)} — ${status.toUpperCase()}.${lockbox}${instr}`,
     );
   }

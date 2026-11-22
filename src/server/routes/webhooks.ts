@@ -4,8 +4,8 @@ import { config } from "../../config.js";
 import { normalizeBoosendWebhook } from "../../channels/boosend/inbound.js";
 import { normalizeTelegramUpdate } from "../../channels/telegram/inbound.js";
 import { ingestInbound, resolveLead } from "../../channels/ingest.js";
-import { sendTelegramMessage } from "../../channels/telegram/client.js";
-import { telegramChatKey } from "../../showing-agent/store.js";
+import { normalizeShowingBotUpdate } from "../../operator/telegram.js";
+import { handleOperatorInbound } from "../../operator/inbound.js";
 import { db, schema } from "../../db/client.js";
 import { enqueue } from "../../jobs/queue.js";
 import { eq } from "drizzle-orm";
@@ -93,28 +93,6 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
     const normalized = normalizeTelegramUpdate(req.body);
     if (!normalized) return reply.send({ ok: true, ignored: true });
 
-    // Lets the realtor discover their chat id for REALTOR_TELEGRAM_CHAT_ID.
-    if (/^\/whoami\b/i.test(normalized.text)) {
-      await sendTelegramMessage(normalized.chatId, `Your Telegram chat id is ${normalized.chatId}.`).catch(() => {});
-      return reply.send({ ok: true, whoami: true });
-    }
-
-    // The realtor's own chat talks to the showing-booking agent, not the lead assistant.
-    if (c.realtorTelegramChatIds.includes(normalized.chatId)) {
-      const chatKey = telegramChatKey(normalized.chatId);
-      const text = normalized.text.replace(/^\/start\b\s*/i, "").trim();
-      if (!text) {
-        await sendTelegramMessage(normalized.chatId, `Hi ${c.REALTOR_NAME} — send me listings (MLS numbers or addresses) and a day/time and I'll book the showings in BrokerBay.`).catch(() => {});
-        return reply.send({ ok: true, operator: true });
-      }
-      await enqueue({
-        type: "showing-agent-turn",
-        payload: { chatKey, text, telegramMessageId: normalized.messageId },
-        dedupeKey: `showing-agent-turn:${chatKey}:${normalized.messageId}`,
-      });
-      return reply.send({ ok: true, operator: true });
-    }
-
     const result = await ingestInbound({
       channel: "telegram",
       externalId: normalized.chatId,
@@ -126,6 +104,19 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
     });
 
     return reply.send({ ok: true, leadId: result.leadId, stored: result.stored });
+  });
+
+  // @showing_ray_bot in server mode (SHOWING_BOT_TRANSPORT=webhook). On a laptop it long-polls instead.
+  app.post("/webhooks/showing-bot", async (req, reply) => {
+    const c = config();
+    if (!c.showingBotEnabled || c.SHOWING_BOT_TRANSPORT !== "webhook") return reply.status(404).send({ error: "not enabled" });
+    const provided = (req.headers["x-telegram-bot-api-secret-token"] as string | undefined) ?? "";
+    if (!c.SHOWING_BOT_WEBHOOK_SECRET || !safeEq(provided, c.SHOWING_BOT_WEBHOOK_SECRET)) {
+      return reply.status(401).send({ error: "invalid secret" });
+    }
+    const inbound = normalizeShowingBotUpdate(req.body);
+    if (inbound) await handleOperatorInbound(inbound);
+    return reply.send({ ok: true });
   });
 
   // ElevenLabs calls this tool once the caller's identity, reason, and callback

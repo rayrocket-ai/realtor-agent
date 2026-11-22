@@ -7,6 +7,8 @@ import { buildApp } from "./server/app.js";
 import { startWorker, stopWorker } from "./jobs/worker.js";
 import { ensureRecurringJobs } from "./jobs/recurring.js";
 import { startGmailPoller, stopGmailPoller } from "./channels/gmail/poller.js";
+import { startShowingBotPolling, stopShowingBotPolling, registerShowingBotWebhook } from "./operator/poller.js";
+import { scheduleStatusSync } from "./jobs/handlers/brokerbay-status-sync.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -26,6 +28,20 @@ async function main(): Promise<void> {
   startGmailPoller();
   await ensureRecurringJobs();
 
+  // @showing_ray_bot: long-poll by default; on a server with HTTPS, SHOWING_BOT_TRANSPORT=webhook.
+  if (c.showingBotEnabled) {
+    if (c.SHOWING_BOT_TRANSPORT === "webhook") {
+      const url = await registerShowingBotWebhook().catch((err) => {
+        console.error("[showing-bot] webhook registration failed:", (err as Error).message);
+        return null;
+      });
+      if (url) console.log(`[showing-bot] webhook: ${url}`);
+    } else {
+      await startShowingBotPolling();
+    }
+    await scheduleStatusSync(60_000);
+  }
+
   if (!c.gmailEnabled) console.warn("[warn] Gmail/Calendar not configured — run `npm run auth:google` and fill in .env");
   if (!c.boosendEnabled) console.warn("[warn] Boosend not configured — WhatsApp/Instagram disabled");
   if (!c.ANTHROPIC_API_KEY && !c.MOCK_ANTHROPIC) {
@@ -35,6 +51,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     console.log(`[shutdown] ${signal}`);
     stopGmailPoller();
+    stopShowingBotPolling();
     stopWorker();
     await app.close();
     await closeDb();

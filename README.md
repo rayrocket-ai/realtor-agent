@@ -15,7 +15,7 @@ Built for a solo agent running everything on one small server (e.g. a Hetzner VP
 - **New-listing matcher** — every morning at 9:00 the matcher checks the live PropTx MLS feed against each buyer profile (budget, areas, beds, property type) and drafts a short personal message pitching up to 3 fresh matches per buyer — never the same listing twice, never homes they've already seen, always through your approval mode. Matches show on each buyer's card and in the morning briefing. Requires the PropTx connection; without it the job just skips.
 - **Lead reactivation** — leads that go quiet get an automatic, personal re-engagement message at 30, 60, and 90 days of silence (in their language, English or Dari, offering a market pulse or fresh listings — the 90-day message politely offers an easy out). Messages go through the same approval mode as everything else; leads with no messaging channel trigger a "needs a personal touch" email to you instead. One message per tier, the clock resets whenever the lead replies, and each morning briefing lists what was re-engaged.
 - **Buyer profiles + weekly update** — a buyer agent scans every buyer client's conversations, showings, tours, and offers, and builds an AI profile per buyer: their requirements (budget, areas, pre-approval, must-haves), every home they've seen with liked/disliked reactions, offers in play, and a suggested next step. Profiles live at `/admin/buyers`, refresh daily at 6:30 (or on demand), and every Monday at 8:00 you get a weekly buyer-clients update email.
-- **Showing-booking agent (you talk to it)** — text it listings and a time (Telegram, the dashboard, or the terminal) and it signs in through Realm/PropTx, opens BrokerBay, and requests the showings. If a slot is taken it offers the nearest open times; if you send several listings it checks each one's availability, orders them by real driving time from the office, and books them back to back. See [Showing-booking agent](#showing-booking-agent).
+- **Showing bot (@showing_ray_bot)** — Ray's private Telegram bot for BrokerBay. Text it listings, a time, and the client; it checks availability, orders the stops by driving time, and books them back to back after you tap Confirm. Runs on a MacBook. See [Showing bot](#showing-bot-showing_ray_bot).
 - **Social media lead capture** — a public page at `/connect` you put in your Instagram/TikTok bio. Viewers pick *buying / selling / general question*, answer a few qualifying questions (timeline, pre-approval, budget…), and leave their contact info — in **English or Dari (دری)** via a toggle. Every submission is auto-scored hot/warm/cold, emailed to you, and lands on the dashboard; leads who leave an email get picked up by the AI assistant automatically (in their chosen language).
 
 ## Setup (about 30 minutes)
@@ -74,41 +74,66 @@ Share `https://YOUR_DOMAIN/connect` as the link in your Instagram/TikTok/Faceboo
 - Open in Dari by default for a Dari-speaking audience: `/connect?lang=prs` (viewers can always switch with the toggle).
 - Submissions appear under **Social Leads** on the dashboard, auto-scored hot/warm/cold, and you get an email for each one. Leads who leave an email address flow straight into the AI assistant's normal follow-up (subject to the same approval mode as everything else); phone-only leads are flagged for you to follow up on WhatsApp.
 
-## Showing-booking agent
+## Showing bot (@showing_ray_bot)
 
-This is *your* assistant, not the lead-facing one. You talk to it in plain text:
+Ray's private Telegram bot for BrokerBay. You text it listings, a day, a start time, and the client's name. It looks each listing up, reads BrokerBay's availability, orders the stops by driving time, and sends back an itinerary card with **Confirm** and **Cancel** buttons. Nothing reaches BrokerBay until you tap Confirm.
 
-> book N1234567 Saturday at 2pm
-> C5555555, 44 King St W and 9 Bay St this Saturday from 1pm — just book them
-> can we move 44 King to 4:30?
-> what's booked this weekend?
+> N1234567, 44 King St W and 9 Bay St Saturday from 1pm for the Smiths
+> move 44 King to 4:30
+> /status
 
-What it does with that:
+**How it schedules.** The first showing starts at the time you asked. If that slot is taken it tries +30, then −30, then +60 minutes, then the next open slot. The other stops follow back to back: 15–30 minutes each (capped by the listing's own maximum), plus the drive, plus a 5-minute buffer. A stop that can't fit is listed with its open times.
 
-1. Looks up every listing (MLS number, address, or a pasted Realm/BrokerBay link) — via your PropTx MLS feed when connected, then in BrokerBay.
-2. Reads BrokerBay's availability for the day (open windows, taken slots, seller blocks, notice requirements).
-3. **One listing:** requests your time if it's open; otherwise replies with the 2–3 nearest open times and asks which you want.
-4. **Several listings:** orders the stops by driving time from `OFFICE_ADDRESS` (Google Maps when `MAPS_API_KEY` is set), chains them back to back with drive time between, and works around blocked slots — a stop that can't fit is listed with its open times so you can add it at the end or another day.
-5. Shows you the itinerary, then submits the requests (immediately with `SHOWING_AGENT_BOOKING=auto`, or after you say "yes" with the default `confirm`; saying "just book it" in the message skips the question).
-6. Adds each showing to your Google Calendar, tracks it under **Showing Agent** on the dashboard, and when BrokerBay's confirmation/decline email arrives it updates the record and messages you the status and lockbox code.
+**What the card shows.** It opens with the CLIENT NAME, then each stop's time, address, price, year built/age, size, access instructions as written on the listing, the listing agent's name and phone, the drive time, and the status (⏳ pending approval, ✅ confirmed, ❌ denied). It is written by code from the MLS feed and BrokerBay, never by the AI. You get an updated card whenever a status changes.
 
-If PropTx asks for its one-time authorization code during sign-in, the agent asks you for it in the same chat and carries on. The browser profile is kept in a Docker volume, so that only happens occasionally.
+**Safety rules built in.**
+- The AI can only *propose*. Bookings, cancellations, and reschedules run only after you tap Confirm, press Confirm on the dashboard, or reply "yes" to that proposal. A double tap books once. Proposals expire after 24 hours.
+- Every outward action is logged with who confirmed it and what happened (dashboard → Showing Agent → Action log).
+- Listing facts belong to the MLS (PropTx); the bot never edits them in BrokerBay. Access instructions are reported as written: SentriLock one-day codes can't come through BrokerBay.
+- Offers and messages to other agents are not built yet. When they are, they will always need your explicit confirmation.
+- No BrokerBay password is stored. You sign in by hand; the saved session works like a password, so it stays in `data/brokerbay/` (gitignored, owner-only).
 
-### Talk to it
+### Before anything else: rotate the exposed credentials
 
-- **Telegram (recommended):** send `/whoami` to your bot, put the number it replies with into `.env` as `REALTOR_TELEGRAM_CHAT_ID=…`, run `bash scripts/deploy.sh`. From then on, messages from your chat go to the showing agent (everyone else is still treated as a lead).
-- **Dashboard:** `https://YOUR_DOMAIN/admin/showing-agent` — chat box plus a table of every request and its status.
-- **Terminal:** `docker compose exec app npx tsx src/cli/showing-agent.ts "book N1234567 Saturday 2pm"` (locally: `npm run showing-agent -- "…"`).
+The BrokerBay password, the Anthropic API key, and the Telegram bot token were pasted into a chat. Replace all three before going live:
+- **Telegram:** in @BotFather send `/revoke`, pick @showing_ray_bot, then `/token` for a new one.
+- **Anthropic:** console.anthropic.com → API keys → delete the old key, create a new one.
+- **BrokerBay:** change the password through Honeywell/Supra SSO.
 
-### Going live with BrokerBay
+Put the new values only in `.env` on your Mac. Never paste them into a chat, email, or document.
 
-Neither Realm/PropTx nor BrokerBay has a booking API, so the agent drives their websites in a headless Chromium session. It ships in **mock mode** (`BROKERBAY_MODE=mock`): everything works end to end against an in-memory BrokerBay so you can try the conversation, but nothing is sent. To go live:
+### Run it on your Mac
 
-1. Put your PropTx sign-on in `.env`: `PROPTX_USER_ID`, `PROPTX_PIN` (the login URL defaults to PropTx's sign-on page; `BROKERBAY_URL` defaults to `https://app.brokerbay.com`).
-2. Calibrate once: `docker compose exec app npx tsx src/cli/brokerbay-probe.ts "N1234567"` (any active MLS number). It signs in (asks for the authorization code in the terminal), searches, opens the booking screen, and prints what it sees, writing screenshots and HTML to `data/browser/debug/` at each step. The page locators were written from BrokerBay's documented flow (universal search → listing → Book Showing → date → time slots → Request) but **could not be verified against the live site from the build environment**, so expect to adjust one or two. Override any of them with `BROKERBAY_SELECTORS_JSON` (keys and defaults are in `src/channels/brokerbay/live.ts`).
-3. Set `BROKERBAY_MODE=live` and redeploy. Keep `SHOWING_AGENT_BOOKING=confirm` for the first few days so you see every plan before it's submitted.
+```bash
+git clone https://github.com/rayrocket-ai/realtor-agent.git && cd realtor-agent
+bash scripts/mac-setup.sh        # Postgres 16 via Homebrew, dependencies, a starter .env
+# edit .env: ANTHROPIC_API_KEY and SHOWING_BOT_TOKEN
+npm run showing-bot              # send /whoami to the bot, put the number in ALLOWED_TELEGRAM_USER_IDS, restart
+```
 
-Notes: booking turns run in the background worker, which handles one job at a time, so a slow browser turn can delay reminders by a minute or two. Failed steps always leave a screenshot in `data/browser/debug/` and the agent tells you what it couldn't do rather than guessing.
+It starts in **mock mode**: the conversation, planning, cards, and buttons all work against a pretend BrokerBay, and nothing is sent. Listings with "busy", "morning", "notice", "auto", or "short" in the address behave differently, so you can see conflicts and alternatives. Add `SHOWING_BOT_DASHBOARD=true` to also open `http://localhost:3000/admin/showing-agent`.
+
+The bot uses long-polling, so it needs no domain or open port. It runs while the Mac is awake and the terminal stays open.
+
+### Phase 0: discovery (do this before going live)
+
+BrokerBay has no public booking API, but its web app talks to its own JSON backend. Building on those calls is far sturdier than clicking buttons, so first record what the app does:
+
+1. `npm run brokerbay:login`: a Chrome window opens at BrokerBay. Sign in (Honeywell SSO, plus MFA if asked), wait for your dashboard, then press Enter in the terminal. The session is saved and checked.
+2. `npm run brokerbay:record`: the terminal walks you through each task: search, view availability, book one real showing, view the confirmation, cancel, build a tour, your listing's showing requests and settings, Message Agents (stop at the preview), Register Offer (look only), feedback. Press Enter before and after each, or `s` to skip. It records the network log and a page trace into `data/brokerbay/discovery/`. Those files contain your login: never share them.
+3. `npm run brokerbay:analyze`: writes `docs/brokerbay-api.md`, a list of BrokerBay's endpoints with field names and types only (no values, cookies, names, or phone numbers). Read it once, then send it to Claude. The live client and the listing-side features get built on it.
+
+Until then, `BROKERBAY_MODE=live` uses the web-UI fallback. Its locators follow BrokerBay's documented booking flow but have not been checked against the real site. Failed steps leave a screenshot in `data/brokerbay/debug/`, and the bot tells you what failed and what still went through.
+
+**When the login expires** the bot messages you once: run `npm run brokerbay:login` again and reply "retry". Anything you already confirmed picks up where it stopped.
+
+**Account verification.** BrokerBay blocks booking for accounts the board or listing agent hasn't verified. The bot says so plainly. BrokerBay support: 1-877-699-6787, support@brokerbay.com.
+
+**Terms.** This automates BrokerBay through your own account at low volume with you confirming every action. It is unofficial, so it can break when BrokerBay changes its site, and BrokerBay's terms of use are worth a read.
+
+### Moving to the server later
+
+The same code runs in Docker. Set `SHOWING_BOT_TRANSPORT=webhook` and `SHOWING_BOT_WEBHOOK_SECRET`, and copy `data/brokerbay/state.json` from the Mac into the `brokerbay_data` volume (sign-in needs a screen, so it happens on the Mac).
 
 ## Day-to-day
 
@@ -130,8 +155,9 @@ npm run dev                # starts server + worker + poller
 # test the agent without any credentials:
 MOCK_ANTHROPIC=1 npm run send-test -- "can I see 12 Main St this weekend?"
 
-# talk to the showing-booking agent (needs ANTHROPIC_API_KEY; BrokerBay is mocked by default):
-npm run showing-agent -- "book 12 Busy St and 45 Morning Ave tomorrow at 1pm"
+# talk to the showing bot from the terminal (needs ANTHROPIC_API_KEY; BrokerBay is mocked by default):
+npm run showing-agent -- "12 Busy St and 45 Morning Ave tomorrow at 1pm for the Smiths"
+npm run showing-agent -- --confirm <action id>
 
 npm test                   # unit tests
 npm run typecheck
@@ -142,7 +168,7 @@ npm run typecheck
 One Node.js process (TypeScript, Fastify) + Postgres + Caddy, via Docker Compose.
 
 - **Inbound:** Gmail poller (every 45s, Gmail history API) and the Boosend webhook both normalize into one `messages` timeline per lead; the same person on email + WhatsApp merges into one lead by email/phone.
-- **Showing agent:** the realtor's own chat (Telegram chat id, dashboard, CLI) runs a separate Claude tool loop (`src/showing-agent/`) whose tools wrap a BrokerBay client (`src/channels/brokerbay/` — Playwright in live mode, in-memory mock otherwise), the drive-time matrix, and a pure back-to-back scheduler (`src/showings/scheduler.ts`). Conversation history lives in `operator_messages`; bookings in `showing_requests`, which BrokerBay's confirmation emails update.
+- **Showing bot:** Ray's chat (`src/operator/`, Telegram today, swappable) feeds a separate Claude tool loop (`src/showing-agent/`). Its tools can only propose; `src/showing-agent/actions.ts` runs a `pending_actions` row once Ray confirms. BrokerBay access is `src/channels/brokerbay/` (its own API once discovered, the web UI meanwhile, an in-memory mock for dev) on one hand-signed-in browser session. Scheduling is the pure `src/showings/scheduler.ts`; cards are rendered by `src/showings/summary.ts`; a 10-minute job tracks BrokerBay status.
 - **Agent:** each inbound message schedules a debounced turn (60s, so rapid texts collapse into one reply). A turn = load lead + timeline from Postgres → Claude (`ANTHROPIC_MODEL`, default `claude-sonnet-5`) with typed tools (`check_availability`, `book_showing`, `draft_offer`, `escalate_to_human`, …) → final text goes back out on the lead's channel. All state lives in Postgres; restarts lose nothing. Every turn is audit-logged in `agent_runs`.
 - **Jobs:** a Postgres-backed queue (`FOR UPDATE SKIP LOCKED`, 15s tick) runs reminders, follow-ups, and notifications — durable across restarts, no double-fires, 3 retries then you get an email.
 - **Offer safety:** `draft_offer` only writes a row and emails you. The single code path that can send an offer (`src/offers/approval.ts`) requires a valid single-use token or an authenticated dashboard action — i.e., you.

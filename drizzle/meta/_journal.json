@@ -64,6 +64,13 @@
       "when": 1788800000000,
       "tag": "0008_showing_agent",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1795800000000,
+      "tag": "0009_showing_bot_v2",
+      "breakpoints": true
     }
   ]
 }

@@ -3,22 +3,35 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("./store.js", () => import("./test-store.js"));
 
 import { state } from "./test-store.js";
-import { executeShowingTool } from "./tools.js";
+import { executeShowingTool, type OperatorContext } from "./tools.js";
 import { setBrokerBayClient } from "../channels/brokerbay/client.js";
 import { MockBrokerBayClient } from "../channels/brokerbay/mock.js";
 import { setMapsClient } from "../channels/maps.js";
+import { registerOperatorChannel, type OperatorMessage } from "../operator/channel.js";
+import { futureDay, iso, label, at } from "./test-helpers.js";
 
-const ctx = { chatKey: "cli" };
-// Saturday 2026-09-12 13:00 Toronto (EDT) = 17:00Z
-const SAT_1PM = "2026-09-12T13:00:00-04:00";
-
+const DAY = futureDay(7);
 let bb: MockBrokerBayClient;
+let sent: Array<{ to: string; msg: OperatorMessage }>;
+
+function ctx(over: Partial<OperatorContext> = {}): OperatorContext {
+  return { chatKey: "telegram:111", turnStartedAt: new Date(), proposedActionIds: [], ...over };
+}
 
 beforeEach(() => {
   state.reset();
   bb = new MockBrokerBayClient();
   setBrokerBayClient(bb);
-  // office -> A 10, B 30, C 20; A<->C 5; B far from both
+  sent = [];
+  registerOperatorChannel("telegram", {
+    async send(to, msg) {
+      sent.push({ to, msg });
+      return { ref: String(sent.length) };
+    },
+    async clearButtons() {},
+    async typing() {},
+  });
+  // office -> A 10, B 30, C 20; A<->C 5; B is 25 from both
   setMapsClient({
     async driveMatrix(stops) {
       const base = [
@@ -33,130 +46,173 @@ beforeEach(() => {
 });
 
 describe("lookup_listing", () => {
-  it("returns a listing_ref and instructions from BrokerBay", async () => {
-    const { result, isError } = await executeShowingTool("lookup_listing", ctx, { query: "N1234567" });
+  it("returns the listing facts and caches them", async () => {
+    const { result, isError } = await executeShowingTool("lookup_listing", ctx(), { query: "N1234567" });
     expect(isError).toBe(false);
     expect(result).toContain("listing_ref: mock:n1234567");
-    expect(result).toContain("MLS N1234567");
+    expect(result).toContain("$1,249,000");
+    expect(result).toContain("Mock Agent · 416-555-0101");
+    expect(result).toContain("access (as written): Lockbox on the front door railing.");
+    expect(state.listings.get("mock:n1234567")?.yearBuilt).toBe(2004);
   });
 
   it("says when nothing is found", async () => {
-    const { result } = await executeShowingTool("lookup_listing", ctx, { query: "99 Sold Ave" });
+    const { result } = await executeShowingTool("lookup_listing", ctx(), { query: "99 Sold Ave" });
     expect(result).toMatch(/No BrokerBay listing found/);
   });
 
-  it("asks for the PropTx code when login needs it", async () => {
-    bb.needsCodeOnce = true;
-    const { result } = await executeShowingTool("lookup_listing", ctx, { query: "N1234567" });
-    expect(result).toMatch(/^LOGIN CODE REQUIRED/);
-    const code = await executeShowingTool("provide_login_code", ctx, { code: "123456" });
-    expect(code.result).toMatch(/Signed in/);
-    const again = await executeShowingTool("lookup_listing", ctx, { query: "N1234567" });
-    expect(again.result).toContain("listing_ref");
+  it("reports an expired login and alerts Ray once", async () => {
+    bb.expired = true;
+    const first = await executeShowingTool("lookup_listing", ctx(), { query: "N1234567" });
+    await executeShowingTool("lookup_listing", ctx(), { query: "N1234567" });
+    expect(first.result).toMatch(/^BROKERBAY LOGIN EXPIRED/);
+    expect(sent.filter((s) => /brokerbay:login/.test(s.msg.text))).toHaveLength(1);
   });
 });
 
 describe("get_showing_availability", () => {
-  it("reports the seller block and nearest alternatives", async () => {
-    const { result } = await executeShowingTool("get_showing_availability", ctx, {
+  it("checks the requested time, then +30, -30, +60, then the next open slot", async () => {
+    const { result } = await executeShowingTool("get_showing_availability", ctx(), {
       listing_ref: "mock:12-busy-st",
-      date: "2026-09-12",
-      requested_time: "2026-09-12T14:30:00-04:00",
+      date: DAY,
+      requested_time: iso(DAY, 14, 30),
     });
-    expect(result).toContain("taken/blocked: 2:00 p.m.–4:00 p.m.");
-    expect(result).toMatch(/NOT available/);
-    expect(result).toMatch(/Nearest open starts: .*4:00 p\.m\./);
+    expect(result).toContain(`taken/blocked: ${label(DAY, 14)}–${label(DAY, 16)}`);
+    expect(result).toContain(`${label(DAY, 14, 30)} taken, ${label(DAY, 15)} taken, ${label(DAY, 14)} taken, ${label(DAY, 15, 30)} taken`);
+    expect(result).toContain(`Best start by Ray's rule:`);
+    expect(result).toContain(label(DAY, 16));
   });
 });
 
-describe("plan_showing_schedule + request_showings", () => {
-  const stops = [
-    { listing_ref: "mock:1-a-st", address: "1 A St" },
-    { listing_ref: "mock:2-b-st", address: "2 B St" },
-    { listing_ref: "mock:3-c-st", address: "3 C St" },
-  ];
+describe("plan_showing_schedule", () => {
+  const stops = [{ listing_ref: "mock:1-a-st" }, { listing_ref: "mock:2-b-st" }, { listing_ref: "mock:3-c-st" }];
 
-  it("orders by drive time, chains times, and books on request", async () => {
-    const plan = await executeShowingTool("plan_showing_schedule", ctx, { stops, window_start: SAT_1PM, duration_min: 30 });
-    expect(plan.isError).toBe(false);
-    // A (10 from office) -> C (5) -> B (25) is the shortest route
-    expect(plan.result).toMatch(/1\. 1 A St[\s\S]*2\. 3 C St[\s\S]*3\. 2 B St/);
-    expect(plan.result).toContain("3 of 3 stops placed");
-    const batchId = plan.result.match(/batch_id: ([0-9a-f-]{36})/)![1]!;
-    expect(state.requests).toHaveLength(3);
+  it("orders by drive time, starts at the requested time, and only proposes", async () => {
+    const c = ctx();
+    const { result, isError } = await executeShowingTool("plan_showing_schedule", c, {
+      stops,
+      window_start: iso(DAY, 13),
+      client_name: "The Smiths",
+    });
+    expect(isError).toBe(false);
+    expect(result).toMatch(/^PROPOSED \(action_id [0-9a-f-]{36}\), nothing sent yet\. 3 of 3 stops placed/);
+    // A (10 from office) -> C (5) -> B (25)
+    expect(result).toMatch(/1\. .* 1 a st[\s\S]*2\. .* 3 c st[\s\S]*3\. .* 2 b st/);
+    expect(state.requests.map((r) => r.startsAt.getTime())[0]).toBe(at(DAY, 13).getTime());
     expect(state.requests.every((r) => r.status === "planned")).toBe(true);
-
-    const booked = await executeShowingTool("request_showings", ctx, { batch_id: batchId, client_name: "The Smiths" });
-    expect(booked.result.split("\n").filter((l) => l.startsWith("✓"))).toHaveLength(3);
-    expect(state.requests.every((r) => r.status === "requested" && r.brokerbayRef)).toBe(true);
-    expect(bb.requests.map((r) => r.clientName)).toEqual(["The Smiths", "The Smiths", "The Smiths"]);
-
-    // Second call is a no-op with a clear message.
-    const again = await executeShowingTool("request_showings", ctx, { batch_id: batchId });
-    expect(again.result).toMatch(/already submitted/);
+    expect(bb.bookings).toHaveLength(0); // nothing went to BrokerBay
+    expect(c.proposedActionIds).toHaveLength(1);
+    const action = state.actions[0]!;
+    expect(action.kind).toBe("book_tour");
+    expect(action.summary).toContain("THE SMITHS");
+    expect(action.summaryHtml).toContain("<b>THE SMITHS</b>");
+    expect(state.tours[0]!.status).toBe("proposed");
   });
 
-  it("works around a seller block and flags the wait", async () => {
-    const busy = [
-      { listing_ref: "mock:12-busy-st", address: "12 Busy St" }, // blocked 2-4pm, index A (10 min)
-      { listing_ref: "mock:2-b-st", address: "2 B St" },
-    ];
-    const plan = await executeShowingTool("plan_showing_schedule", ctx, { stops: busy, window_start: "2026-09-12T14:00:00-04:00", duration_min: 30 });
-    const busyRow = state.requests.find((r) => r.propertyAddress === "12 Busy St")!;
-    // Must start at/after 4pm Toronto = 20:00Z
-    expect(busyRow.startsAt.getTime()).toBeGreaterThanOrEqual(Date.parse("2026-09-12T20:00:00Z"));
-    expect(plan.result).toContain("BrokerBay notes: 12 Busy St: Seller unavailable 2–4 PM");
+  it("chains with drive time plus the 5-minute buffer", async () => {
+    await executeShowingTool("plan_showing_schedule", ctx(), { stops: stops.slice(0, 2), window_start: iso(DAY, 13), duration_min: 30 });
+    const [first, second] = state.requests;
+    const gap = (second!.startsAt.getTime() - first!.endsAt.getTime()) / 60_000;
+    expect(gap).toBeGreaterThanOrEqual(second!.travelMinutesFromPrev! + 5);
   });
 
-  it("reports alternatives for a single stop at a taken time", async () => {
-    const plan = await executeShowingTool("plan_showing_schedule", ctx, {
-      stops: [{ listing_ref: "mock:12-busy-st", address: "12 Busy St" }],
-      window_start: "2026-09-12T14:30:00-04:00",
+  it("caps the showing length at the listing's maximum", async () => {
+    await executeShowingTool("plan_showing_schedule", ctx(), { stops: [{ listing_ref: "mock:9-short-rd" }], window_start: iso(DAY, 13), duration_min: 30 });
+    const r = state.requests[0]!;
+    expect((r.endsAt.getTime() - r.startsAt.getTime()) / 60_000).toBe(15);
+  });
+
+  it("works around a seller block and flags the move", async () => {
+    const { result } = await executeShowingTool("plan_showing_schedule", ctx(), {
+      stops: [{ listing_ref: "mock:12-busy-st" }],
+      window_start: iso(DAY, 14, 30),
     });
-    expect(plan.result).toMatch(/Requested .* is not open; nearest open starts:/);
+    expect(state.requests[0]!.startsAt.getTime()).toBe(at(DAY, 16).getTime());
+    expect(result).toContain("BrokerBay notes: 12 busy st: Seller unavailable 2–4 PM");
+    expect(result).toMatch(/starts 90 min later/);
   });
 
-  it("lists a morning-only listing as unplaced with its open times", async () => {
-    const plan = await executeShowingTool("plan_showing_schedule", ctx, {
-      stops: [{ listing_ref: "mock:5-morning-ave", address: "5 Morning Ave" }, { listing_ref: "mock:1-a-st", address: "1 A St" }],
-      window_start: SAT_1PM,
-      window_end: "2026-09-12T17:00:00-04:00",
+  it("lists a stop that can't fit with its open times", async () => {
+    const { result } = await executeShowingTool("plan_showing_schedule", ctx(), {
+      stops: [{ listing_ref: "mock:5-morning-ave" }, { listing_ref: "mock:1-a-st" }],
+      window_start: iso(DAY, 13),
+      window_end: iso(DAY, 17),
     });
-    expect(plan.result).toContain("1 of 2 stops placed");
-    // nearest open times first (the morning window ends at noon)
-    expect(plan.result).toMatch(/✗ 5 Morning Ave[^\n]*Open times: 11:30 a\.m\., 11:15 a\.m\./);
+    expect(result).toContain("1 of 2 stops placed");
+    expect(result).toMatch(/✗ 5 morning ave didn't fit; open: /);
   });
 
-  it("marks a request failed with alternatives when the slot was taken meanwhile", async () => {
-    await executeShowingTool("plan_showing_schedule", ctx, {
-      stops: [{ listing_ref: "mock:1-a-st", address: "1 A St" }],
-      window_start: SAT_1PM,
+  it("replaces an older unconfirmed plan for the same day and listings", async () => {
+    await executeShowingTool("plan_showing_schedule", ctx(), { stops, window_start: iso(DAY, 13) });
+    await executeShowingTool("plan_showing_schedule", ctx(), { stops, window_start: iso(DAY, 14) });
+    expect(state.actions.map((a) => a.status)).toEqual(["superseded", "proposed"]);
+  });
+});
+
+describe("confirm_pending_action", () => {
+  it("refuses to confirm without a newer message from Ray", async () => {
+    const c = ctx({ turnStartedAt: new Date(Date.now() - 1000) });
+    await executeShowingTool("plan_showing_schedule", c, { stops: [{ listing_ref: "mock:1-a-st" }], window_start: iso(DAY, 13) });
+    const id = state.actions[0]!.id;
+    const { result } = await executeShowingTool("confirm_pending_action", c, { action_id: id, decision: "confirm" });
+    expect(result).toMatch(/^Not allowed/);
+    expect(bb.bookings).toHaveLength(0);
+  });
+
+  it("books after Ray's typed yes, using BrokerBay's native tour", async () => {
+    await executeShowingTool("plan_showing_schedule", ctx(), {
+      stops: [{ listing_ref: "mock:1-a-st" }, { listing_ref: "mock:7-auto-cres" }],
+      window_start: iso(DAY, 13),
+      client_name: "Smith",
     });
+    const id = state.actions[0]!.id;
+    await new Promise((r) => setTimeout(r, 5));
+    const { result } = await executeShowingTool("confirm_pending_action", ctx(), { action_id: id, decision: "confirm" });
+    expect(result).toContain("Sent 2 of 2 to BrokerBay.");
+    expect(result).toContain("CONFIRMED");
+    expect(result).toContain("requested, waiting for the listing brokerage");
+    expect(bb.bookings.map((b) => b.tourRef)).toEqual([expect.stringMatching(/^MOCK-TOUR/), expect.stringMatching(/^MOCK-TOUR/)]);
+    expect(bb.bookings.every((b) => b.appointmentType === "buyer_broker" && b.clientName === "Smith")).toBe(true);
+    expect(state.actions[0]!.status).toBe("done");
+    expect(state.actions[0]!.decidedVia).toBe("chat_reply");
+    expect(state.tours[0]!.status).toBe("booked");
+  });
+
+  it("cancels on a typed no", async () => {
+    await executeShowingTool("plan_showing_schedule", ctx(), { stops: [{ listing_ref: "mock:1-a-st" }], window_start: iso(DAY, 13) });
+    await new Promise((r) => setTimeout(r, 5));
+    const { result } = await executeShowingTool("confirm_pending_action", ctx(), { action_id: state.actions[0]!.id, decision: "cancel" });
+    expect(result).toMatch(/Cancelled/);
+    expect(state.requests[0]!.status).toBe("cancelled");
+  });
+});
+
+describe("reschedule and cancel", () => {
+  it("are proposals too, and run only when confirmed", async () => {
+    await executeShowingTool("plan_showing_schedule", ctx(), { stops: [{ listing_ref: "mock:1-a-st" }], window_start: iso(DAY, 13) });
+    await new Promise((r) => setTimeout(r, 5));
+    await executeShowingTool("confirm_pending_action", ctx(), { action_id: state.actions[0]!.id, decision: "confirm" });
     const row = state.requests[0]!;
-    // Someone else books the exact slot before we submit.
-    await bb.requestShowing({ listingRef: "mock:1-a-st", startsAt: row.startsAt, durationMin: 30 });
-    const res = await executeShowingTool("request_showings", ctx, { request_ids: [row.id] });
-    expect(res.result).toMatch(/^✗ 1 A St/);
-    expect(res.result).toMatch(/Nearest open:/);
-    expect(row.status).toBe("failed");
-
-    const moved = await executeShowingTool("reschedule_showing_request", ctx, { request_id: row.id, new_starts_at: "2026-09-12T15:00:00-04:00" });
-    expect(moved.result).toMatch(/moved to .* requested/);
     expect(row.status).toBe("requested");
 
-    const cancelled = await executeShowingTool("cancel_showing_request", ctx, { request_id: row.id });
-    expect(cancelled.result).toMatch(/^Cancelled/);
-    expect(row.status).toBe("cancelled");
-  });
+    const c = ctx();
+    const prop = await executeShowingTool("reschedule_showing_request", c, { request_id: row.id, new_starts_at: iso(DAY, 15) });
+    expect(prop.result).toMatch(/^PROPOSED/);
+    expect(row.startsAt.getTime()).toBe(at(DAY, 13).getTime());
+    await new Promise((r) => setTimeout(r, 5));
+    const moved = await executeShowingTool("confirm_pending_action", ctx(), { action_id: c.proposedActionIds[0]!, decision: "confirm" });
+    expect(moved.result).toMatch(/moved to/);
+    expect(row.startsAt.getTime()).toBe(at(DAY, 15).getTime());
+    expect(bb.bookings.filter((b) => b.status === "cancelled")).toHaveLength(1);
 
-  it("auto-confirm listings come back confirmed with lockbox", async () => {
-    await executeShowingTool("plan_showing_schedule", ctx, {
-      stops: [{ listing_ref: "mock:7-auto-cres", address: "7 Auto Cres" }],
-      window_start: SAT_1PM,
-    });
-    const res = await executeShowingTool("request_showings", ctx, { request_ids: [state.requests[0]!.id] });
-    expect(res.result).toMatch(/CONFIRMED \(lockbox 1234\)/);
-    const list = await executeShowingTool("list_showing_requests", ctx, { from: "2026-09-01T00:00:00Z", to: "2026-09-30T00:00:00Z" });
-    expect(list.result).toMatch(/\[confirmed\] 7 Auto Cres/);
+    const c2 = ctx();
+    await executeShowingTool("cancel_showing_request", c2, { request_id: row.id });
+    await new Promise((r) => setTimeout(r, 5));
+    const cancelled = await executeShowingTool("confirm_pending_action", ctx(), { action_id: c2.proposedActionIds[0]!, decision: "confirm" });
+    expect(cancelled.result).toMatch(/Cancelled/);
+    expect(row.status).toBe("cancelled");
+
+    const list = await executeShowingTool("list_showing_requests", ctx(), {});
+    expect(list.result).toMatch(/\[cancelled\] 1 a st/);
   });
 });

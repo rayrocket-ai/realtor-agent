@@ -226,10 +226,14 @@ function addODataParams(url: URL, params: Record<string, string>): URL {
 }
 
 async function query(filters: string[], limit: number): Promise<MlsListing[]> {
+  return (await queryRows(filters, limit, SELECT_FIELDS)).map(normalize);
+}
+
+async function queryRows(filters: string[], limit: number, select: string): Promise<ResoRow[]> {
   const c = config();
   const url = endpoint();
   const params: Record<string, string> = {
-    $select: SELECT_FIELDS,
+    $select: select,
     $top: String(Math.min(Math.max(limit, 1), 25)),
   };
   if (filters.length) params.$filter = filters.join(" and ");
@@ -250,7 +254,7 @@ async function query(filters: string[], limit: number): Promise<MlsListing[]> {
     throw new Error(`PropTx RESO API returned HTTP ${response.status}: ${body.slice(0, 300)}`);
   }
   const payload = (await response.json()) as { value?: ResoRow[] };
-  return (payload.value ?? []).map(normalize);
+  return payload.value ?? [];
 }
 
 export async function searchListings(criteria: ListingSearchCriteria): Promise<MlsListing[]> {
@@ -464,5 +468,38 @@ export async function searchListingsByAddress(
     parsed,
     exact: false,
     listings: [...bestByAddress.values()].slice(0, Math.min(Math.max(limit, 1), 8)),
+  };
+}
+
+/** Extra fields for showing summaries. Kept out of SELECT_FIELDS so other searches never depend on them. */
+const SHOWING_EXTRA_FIELDS = ["LivingAreaRange", "BuildingAreaTotal", "ListAgentDirectPhone", "ListOfficePhone"];
+
+export interface ShowingDetails {
+  listing: MlsListing;
+  size: string | null;
+  agentPhone: string | null;
+}
+
+/**
+ * Listing facts for a showing summary (price, age, size, listing agent phone).
+ * If the feed refuses the extra fields, falls back to the standard set.
+ */
+export async function getShowingDetails(mlsNumber: string): Promise<ShowingDetails | null> {
+  const cleaned = mlsNumber.trim();
+  if (!cleaned) return null;
+  const value = quoteOData(cleaned);
+  const filter = [`(ListingId eq ${value} or ListingKey eq ${value})`];
+  let row: ResoRow | undefined;
+  try {
+    row = (await queryRows(filter, 1, `${SELECT_FIELDS},${SHOWING_EXTRA_FIELDS.join(",")}`))[0];
+  } catch {
+    row = (await queryRows(filter, 1, SELECT_FIELDS))[0];
+  }
+  if (!row) return null;
+  const area = stringValue(row.LivingAreaRange) ?? (numberValue(row.BuildingAreaTotal) ? `${numberValue(row.BuildingAreaTotal)}` : null);
+  return {
+    listing: normalize(row),
+    size: area ? `${area} sqft` : null,
+    agentPhone: stringValue(row.ListAgentDirectPhone) ?? stringValue(row.ListOfficePhone),
   };
 }

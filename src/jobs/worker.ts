@@ -20,6 +20,11 @@ export function stopWorker(): void {
   timer = undefined;
 }
 
+/** Start draining now instead of waiting for the next tick (used for Ray's chat messages). */
+export function kickWorker(): void {
+  if (timer) void tick();
+}
+
 export async function tick(): Promise<void> {
   if (draining) return;
   draining = true;

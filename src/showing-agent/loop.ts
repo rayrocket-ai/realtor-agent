@@ -8,6 +8,8 @@ import { appendOperatorMessage, loadOperatorHistory, recordAgentRun } from "./st
 export interface ShowingAgentTurnResult {
   output: string;
   toolCalls: number;
+  /** Actions proposed this turn; the caller shows Confirm/Cancel for each. */
+  proposedActionIds: string[];
 }
 
 function nowLine(): string {
@@ -24,7 +26,8 @@ function nowLine(): string {
  * One turn of the realtor's showing-booking assistant. History lives in
  * operator_messages so a Telegram thread, the dashboard, and the CLI each
  * continue where they left off. Returns the reply text (delivery is the
- * caller's job) — no approval queue: this is Ray talking to his own tool.
+ * caller's job). Outward BrokerBay actions are only proposed here; they run
+ * after Ray confirms (see actions.ts).
  */
 export async function runShowingAgentTurn(chatKey: string, text: string): Promise<ShowingAgentTurnResult> {
   const c = config();
@@ -33,6 +36,7 @@ export async function runShowingAgentTurn(chatKey: string, text: string): Promis
   const system = showingAgentPrompt();
 
   const history = await loadOperatorHistory(chatKey);
+  const ctx = { chatKey, turnStartedAt: new Date(), proposedActionIds: [] as string[] };
   const userContent = `${nowLine()}\n${text.trim()}`;
   await appendOperatorMessage(chatKey, "user", userContent, text.trim());
   const messages: Anthropic.MessageParam[] = [...history, { role: "user", content: userContent }];
@@ -74,7 +78,7 @@ export async function runShowingAgentTurn(chatKey: string, text: string): Promis
 
       const results: Anthropic.ToolResultBlockParam[] = [];
       for (const tu of toolUses) {
-        const { result, isError } = await executeShowingTool(tu.name, { chatKey }, tu.input as Record<string, unknown>);
+        const { result, isError } = await executeShowingTool(tu.name, ctx, tu.input as Record<string, unknown>);
         toolCallLog.push({ name: tu.name, input: tu.input, result: result.slice(0, 1500), isError });
         results.push({ type: "tool_result", tool_use_id: tu.id, content: result, is_error: isError });
       }
@@ -112,7 +116,7 @@ export async function runShowingAgentTurn(chatKey: string, text: string): Promis
       inputTokens,
       outputTokens,
     });
-    return { output: finalText, toolCalls: toolCallLog.length };
+    return { output: finalText, toolCalls: toolCallLog.length, proposedActionIds: ctx.proposedActionIds };
   } catch (err) {
     await recordAgentRun({
       leadId: null,
