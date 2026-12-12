@@ -1,20 +1,20 @@
 /**
- * One-time (and whenever it expires) BrokerBay sign-in, done by a human.
- * Opens a visible browser at BrokerBay; you sign in through Honeywell/Supra SSO
- * (and MFA), then press Enter here. The session is saved to
- * BROKERBAY_DATA_DIR/state.json (readable only by you) and reused by the bot.
+ * Manual BrokerBay sign-in, the fallback when automatic sign-in isn't set up
+ * (BROKERBAY_EMAIL / BROKERBAY_PASSWORD) or fails. Opens a visible browser on the
+ * bot's own profile; you sign in, then press Enter here. Stop the bot first:
+ * only one process can use the profile at a time.
  *
  *   npm run brokerbay:login
  */
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { loadConfig } from "../config.js";
-import { brokerbayPaths, isLoginUrl, openBrowserContext, saveStorageState } from "../channels/brokerbay/session.js";
+import { brokerbayPaths, isLoginUrl, openPersistentContext, saveStorageState } from "../channels/brokerbay/session.js";
 
 async function main(): Promise<void> {
   const c = loadConfig();
-  const { browser, context } = await openBrowserContext({ headless: false, useSavedLogin: false });
-  const page = await context.newPage();
+  const context = await openPersistentContext({ headless: false });
+  const page = context.pages()[0] ?? (await context.newPage());
   await page.goto(c.BROKERBAY_URL, { waitUntil: "domcontentloaded" }).catch(() => {});
 
   const rl = readline.createInterface({ input: stdin, output: stdout });
@@ -26,26 +26,26 @@ async function main(): Promise<void> {
   if (isLoginUrl(page.url())) {
     console.error(`\nThe window is still on a sign-in page (${new URL(page.url()).hostname}). Finish signing in, then run this again.`);
     rl.close();
-    await browser.close();
+    await context.close();
     process.exit(1);
   }
 
   await saveStorageState(context);
   const { statePath } = brokerbayPaths();
 
-  // Verify the saved state on its own, in a fresh context.
-  await browser.close();
-  const check = await openBrowserContext({ headless: true });
-  const p2 = await check.context.newPage();
+  // Verify by reopening the profile headless.
+  await context.close();
+  const check = await openPersistentContext({ headless: true });
+  const p2 = check.pages()[0] ?? (await check.newPage());
   await p2.goto(c.BROKERBAY_URL, { waitUntil: "domcontentloaded" }).catch(() => {});
   await p2.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
   const ok = !isLoginUrl(p2.url());
-  await check.browser.close();
+  await check.close();
   rl.close();
 
   if (!ok) {
     console.error(
-      `\nSaved ${statePath}, but reopening it landed on a sign-in page. BrokerBay may keep the login in a way a saved session can't carry. Tell Claude; the bot would then need to keep one browser window open instead.`,
+      `\nReopening the profile landed on a sign-in page. Set BROKERBAY_EMAIL / BROKERBAY_PASSWORD so the bot can sign itself in.`,
     );
     process.exit(1);
   }

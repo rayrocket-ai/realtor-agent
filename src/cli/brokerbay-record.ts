@@ -14,11 +14,11 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { loadConfig } from "../config.js";
-import { brokerbayPaths, hasSavedLogin, isLoginUrl, openBrowserContext } from "../channels/brokerbay/session.js";
+import { brokerbayPaths, isLoginUrl, openPersistentContext } from "../channels/brokerbay/session.js";
 import type { FlowMarker } from "../discovery/har.js";
 
 export const DISCOVERY_FLOWS: Array<{ id: string; what: string }> = [
-  { id: "search_listing", what: "Search for a listing by MLS number, then by address, and open it." },
+  { id: "search_listing", what: "Use the top bar \"Search listings or agents\" to find a listing by MLS number, then by address, and open it." },
   { id: "view_availability", what: "On that listing, open the booking screen and look at the available (light green) dates and times. Don't book yet." },
   { id: "book_showing", what: "Book one real showing you actually want (Buyer/Broker, pick date/time/duration, Book Showing). You can cancel it afterwards." },
   { id: "view_confirmation", what: "Open your Showings tab and click into that booking to see its status and access instructions." },
@@ -29,30 +29,32 @@ export const DISCOVERY_FLOWS: Array<{ id: string; what: string }> = [
   { id: "message_agents", what: "Open Message Agents on your listing and get as far as the template preview. Only press Send if you really mean to." },
   { id: "register_offer", what: "Open Register Offer on a listing and look at the form. Only submit a real offer." },
   { id: "view_feedback", what: "Open feedback for one of your listings and look at the responses." },
+  { id: "tour_menu", what: "Click through the left menu once: Brokerage (Listings, Open Houses, Haves / Wants), Dashboard, Lockboxes, My Activities, Showings, My Favorites, Analytics, Contacts, plus the bell and chat icons." },
 ];
 
 async function main(): Promise<void> {
   const c = loadConfig();
-  if (!hasSavedLogin()) {
-    console.error("No saved BrokerBay login yet. Run `npm run brokerbay:login` first.");
-    process.exit(1);
-  }
   const only = process.argv.slice(2);
   const flows = only.length ? DISCOVERY_FLOWS.filter((f) => only.includes(f.id)) : DISCOVERY_FLOWS;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const dir = path.join(brokerbayPaths().discoveryDir, stamp);
   await fs.mkdir(dir, { recursive: true });
 
-  const { browser, context } = await openBrowserContext({ headless: false, recordHarPath: path.join(dir, "session.har") });
+  // Separate profile so recording never disturbs the bot; sign in once in this window if asked.
+  const context = await openPersistentContext({
+    headless: false,
+    recordHarPath: path.join(dir, "session.har"),
+    profileDir: path.join(brokerbayPaths().dataDir, "discovery-profile"),
+  });
   await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
-  const page = await context.newPage();
+  const page = context.pages()[0] ?? (await context.newPage());
   await page.goto(c.BROKERBAY_URL, { waitUntil: "domcontentloaded" }).catch(() => {});
   await page.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
+  const rlLogin = readline.createInterface({ input: stdin, output: stdout });
   if (isLoginUrl(page.url())) {
-    console.error("The saved login has expired. Run `npm run brokerbay:login` again, then retry.");
-    await browser.close();
-    process.exit(1);
+    await rlLogin.question("Sign in to BrokerBay in the window (Honeywell email + password), then press Enter… ");
   }
+  rlLogin.close();
 
   const rl = readline.createInterface({ input: stdin, output: stdout });
   const markers: FlowMarker[] = [];
@@ -71,7 +73,6 @@ async function main(): Promise<void> {
 
   await context.tracing.stop({ path: path.join(dir, "trace.zip") });
   await context.close(); // flushes the HAR
-  await browser.close();
   await fs.writeFile(path.join(dir, "flows.json"), JSON.stringify(markers, null, 2));
   for (const f of ["session.har", "trace.zip", "flows.json"]) await fs.chmod(path.join(dir, f), 0o600).catch(() => {});
 

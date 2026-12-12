@@ -1,7 +1,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { and, asc, desc, eq, gte, inArray, lte } from "drizzle-orm";
 import { db, schema } from "../db/client.js";
-import type { BrokerbayListingRow, PendingAction, ShowingRequest, ShowingTour } from "../db/schema.js";
+import type { BrokerbayListingRow, Listing, ListingShowing, PendingAction, ShowingRequest, ShowingTour } from "../db/schema.js";
 
 const HISTORY_LIMIT = 60;
 
@@ -207,4 +207,51 @@ export async function setAppState(key: string, value: unknown): Promise<void> {
     .insert(schema.appState)
     .values({ key, value })
     .onConflictDoUpdate({ target: schema.appState.key, set: { value, updatedAt: new Date() } });
+}
+
+// ---------- Ray's listings (listing side) ----------
+
+export async function activeListings(): Promise<Listing[]> {
+  return db().query.listings.findMany({ where: eq(schema.listings.status, "active"), orderBy: asc(schema.listings.propertyAddress) });
+}
+
+export async function getListingById(id: string): Promise<Listing | null> {
+  return (await db().query.listings.findFirst({ where: eq(schema.listings.id, id) })) ?? null;
+}
+
+export async function createListing(values: typeof schema.listings.$inferInsert): Promise<Listing> {
+  return (await db().insert(schema.listings).values(values).returning())[0]!;
+}
+
+export async function updateListing(id: string, patch: Partial<typeof schema.listings.$inferInsert>): Promise<void> {
+  await db().update(schema.listings).set(patch).where(eq(schema.listings.id, id));
+}
+
+export async function listingShowingsBetween(from: Date, to: Date): Promise<ListingShowing[]> {
+  return db().query.listingShowings.findMany({
+    where: and(gte(schema.listingShowings.startsAt, from), lte(schema.listingShowings.startsAt, to)),
+    orderBy: asc(schema.listingShowings.startsAt),
+  });
+}
+
+export async function getListingShowing(id: string): Promise<ListingShowing | null> {
+  return (await db().query.listingShowings.findFirst({ where: eq(schema.listingShowings.id, id) })) ?? null;
+}
+
+export async function listingShowingByRef(ref: string): Promise<ListingShowing | null> {
+  return (await db().query.listingShowings.findFirst({ where: eq(schema.listingShowings.brokerbayRef, ref) })) ?? null;
+}
+
+export async function listingShowingsForListing(listingId: string, from: Date, to: Date): Promise<ListingShowing[]> {
+  return db().query.listingShowings.findMany({
+    where: and(eq(schema.listingShowings.listingId, listingId), gte(schema.listingShowings.startsAt, from), lte(schema.listingShowings.startsAt, to)),
+  });
+}
+
+export async function insertListingShowing(values: typeof schema.listingShowings.$inferInsert): Promise<ListingShowing> {
+  return (await db().insert(schema.listingShowings).values(values).returning())[0]!;
+}
+
+export async function updateListingShowing(id: string, patch: Partial<typeof schema.listingShowings.$inferInsert>): Promise<void> {
+  await db().update(schema.listingShowings).set({ ...patch, updatedAt: new Date() }).where(eq(schema.listingShowings.id, id));
 }

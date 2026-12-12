@@ -8,6 +8,7 @@ import { notifyOperators } from "../operator/channel.js";
 
 const FEEDBACK_DELAY_MS = 4 * 60 * 60 * 1000; // ask 4h after the showing
 const MATCH_WINDOW_MS = 3 * 60 * 60 * 1000;
+const SAME_SHOWING_MS = 15 * 60 * 1000;
 
 /** Loose address match: same street number + first street word. */
 export function addressMatches(a: string, b: string): boolean {
@@ -80,20 +81,58 @@ export async function ingestBrokerBayEvent(ev: BrokerBayEvent): Promise<string> 
               ? "requested"
               : "confirmed";
 
-    const [row] = await d
-      .insert(schema.listingShowings)
-      .values({
-        listingId: listing.id,
-        agentName: ev.agentName,
-        agentEmail: ev.agentEmail,
-        agentPhone: ev.agentPhone,
-        agentLeadId: lead?.id ?? null,
-        startsAt: ev.startsAt,
-        status,
-      })
-      .returning();
+    // The same showing may already be known (from BrokerBay's own data or an earlier email).
+    const near = ev.startsAt
+      ? await d.query.listingShowings.findMany({
+          where: and(
+            eq(schema.listingShowings.listingId, listing.id),
+            gte(schema.listingShowings.startsAt, new Date(ev.startsAt.getTime() - SAME_SHOWING_MS)),
+            lte(schema.listingShowings.startsAt, new Date(ev.startsAt.getTime() + SAME_SHOWING_MS)),
+          ),
+        })
+      : [];
+    const existing = near.find(
+      (r) => !ev.agentEmail || !r.agentEmail || r.agentEmail.toLowerCase() === ev.agentEmail.toLowerCase(),
+    );
+    let row: typeof existing;
+    if (existing) {
+      [row] = await d
+        .update(schema.listingShowings)
+        .set({
+          status,
+          agentName: existing.agentName ?? ev.agentName,
+          agentEmail: existing.agentEmail ?? ev.agentEmail,
+          agentPhone: existing.agentPhone ?? ev.agentPhone,
+          agentLeadId: existing.agentLeadId ?? lead?.id ?? null,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.listingShowings.id, existing.id))
+        .returning();
+    } else {
+      [row] = await d
+        .insert(schema.listingShowings)
+        .values({
+          listingId: listing.id,
+          agentName: ev.agentName,
+          agentEmail: ev.agentEmail,
+          agentPhone: ev.agentPhone,
+          agentLeadId: lead?.id ?? null,
+          startsAt: ev.startsAt,
+          status,
+        })
+        .returning();
+    }
 
-    if (status === "confirmed" && lead) {
+    // Tell Ray: new requests get a card; status changes a one-line update.
+    const listingSide = await import("../showing-agent/listing-side.js");
+    if (!existing) await listingSide.notifyIncoming(row!.id).catch((err) => console.error("[brokerbay] notify failed:", err));
+    else if (existing.status !== status) {
+      await notifyOperators(
+        `🔔 ${listing.propertyAddress}: ${row!.agentName ?? "a showing"}${row!.startsAt ? ` ${fmtWhen(row!.startsAt)}` : ""} is now ${status}`,
+      ).catch(() => {});
+    }
+
+    if (status === "confirmed" && lead && existing?.status !== "confirmed") {
       const base = ev.startsAt ? ev.startsAt.getTime() : Date.now();
       await enqueue({
         type: "feedback-request",
@@ -200,9 +239,24 @@ async function syncShowingRequest(ev: BrokerBayEvent): Promise<string | null> {
   if (ev.kind !== "unknown" && ev.kind !== "requested") {
     const lockbox = ev.lockboxCode ? ` Lockbox: ${ev.lockboxCode}.` : "";
     const instr = ev.instructions ? ` ${ev.instructions}` : "";
-    await notifyOperators(
-      `BrokerBay: ${target.propertyAddress} ${fmtWhen(target.startsAt)} — ${status.toUpperCase()}.${lockbox}${instr}`,
-    );
+    const line = `BrokerBay: ${target.propertyAddress} ${fmtWhen(target.startsAt)} — ${status.toUpperCase()}.${lockbox}${instr}`;
+    // With a tour, resend the whole card so Ray sees the day at a glance.
+    if (target.tourId) {
+      const store = await import("../showing-agent/store.js");
+      const summary = await import("../showings/summary.js");
+      const tour = await store.getTour(target.tourId);
+      const rows = await store.showingRequestsByTour(target.tourId);
+      if (tour) {
+        const listings = await store.listingsByRefs(rows.map((r) => r.listingRef).filter((x): x is string => Boolean(x)));
+        const input = { tour, rows, listings, timeZone: config().TZ };
+        await notifyOperators({
+          text: `${line}\n\n${summary.renderTourSummaryText(input)}`,
+          html: `${summary.escapeHtml(line)}\n\n${summary.renderTourSummaryHtml(input)}`,
+        });
+        return `showing request ${target.id} synced (${status}) for ${target.propertyAddress}`;
+      }
+    }
+    await notifyOperators(line);
   }
   return `showing request ${target.id} synced (${status}) for ${target.propertyAddress}`;
 }

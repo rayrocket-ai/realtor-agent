@@ -9,6 +9,7 @@ import { ensureRecurringJobs } from "./jobs/recurring.js";
 import { startGmailPoller, stopGmailPoller } from "./channels/gmail/poller.js";
 import { startShowingBotPolling, stopShowingBotPolling, registerShowingBotWebhook } from "./operator/poller.js";
 import { scheduleStatusSync } from "./jobs/handlers/brokerbay-status-sync.js";
+import { scheduleKeepalive } from "./jobs/handlers/brokerbay-keepalive.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -39,8 +40,10 @@ async function main(): Promise<void> {
     } else {
       await startShowingBotPolling();
     }
-    await scheduleStatusSync(60_000);
   }
+  // Always-on BrokerBay: stay signed in and watch for changes (live mode only for the keep-alive).
+  await scheduleKeepalive(30_000);
+  await scheduleStatusSync(60_000);
 
   if (!c.gmailEnabled) console.warn("[warn] Gmail/Calendar not configured — run `npm run auth:google` and fill in .env");
   if (!c.boosendEnabled) console.warn("[warn] Boosend not configured — WhatsApp/Instagram disabled");

@@ -40,6 +40,7 @@ function chunks(text: string, max: number): string[] {
 
 export function telegramShowingBot(): OperatorChannel {
   return {
+    supportsButtons: true,
     async send(chatId: string, msg: OperatorMessage) {
       if (!config().showingBotEnabled) {
         console.log(`[showing-bot:dry-run] -> ${chatId}: ${msg.text.slice(0, 300)}`);

@@ -6,6 +6,7 @@ import { notifyOperators } from "../../operator/channel.js";
 import { expireStaleActions } from "../../showing-agent/actions.js";
 import { alertSessionExpired } from "../../showing-agent/alerts.js";
 import { findStatusChanges } from "../../showing-agent/status-sync.js";
+import { syncIncoming } from "../../showing-agent/listing-side.js";
 import { getTour, listingsByRefs, showingRequestsByTour, trackedShowingRequests, updateShowingRequest } from "../../showing-agent/store.js";
 import { renderTourSummaryHtml, renderTourSummaryText, statusLabel, escapeHtml } from "../../showings/summary.js";
 import type { JobHandler } from "./index.js";
@@ -26,6 +27,11 @@ export async function scheduleStatusSync(delayMs = INTERVAL_MS): Promise<void> {
 export const brokerbayStatusSyncHandler: JobHandler = async () => {
   try {
     await expireStaleActions();
+    // Listing side: requests other agents booked on Ray's listings.
+    await syncIncoming().catch((err) => {
+      if (err instanceof BrokerBaySessionExpired) return alertSessionExpired(err.message);
+      console.error("[status-sync] listing-side sync failed:", (err as Error).message);
+    });
     const tracked = await trackedShowingRequests(new Date(Date.now() - 2 * 3_600_000));
     if (!tracked.length) return;
     const bb = await brokerBayClient();
@@ -39,7 +45,7 @@ export const brokerbayStatusSyncHandler: JobHandler = async () => {
         return;
       }
       if (err instanceof BrokerBaySessionExpired) {
-        await alertSessionExpired();
+        await alertSessionExpired(err.message);
         return;
       }
       throw err;

@@ -14,6 +14,8 @@ import { loadConfig } from "./config.js";
 import { db, closeDb } from "./db/client.js";
 import { startWorker, stopWorker } from "./jobs/worker.js";
 import { scheduleStatusSync } from "./jobs/handlers/brokerbay-status-sync.js";
+import { scheduleKeepalive } from "./jobs/handlers/brokerbay-keepalive.js";
+import { scheduleRecurring } from "./jobs/recurring.js";
 import { startShowingBotPolling, stopShowingBotPolling } from "./operator/poller.js";
 import { hasSavedLogin, brokerbayPaths } from "./channels/brokerbay/session.js";
 
@@ -33,11 +35,14 @@ async function main(): Promise<void> {
   }
   if (!c.ANTHROPIC_API_KEY && !c.MOCK_ANTHROPIC) console.warn("[warn] ANTHROPIC_API_KEY is missing; the bot can't think until it's set.");
   if (c.brokerbayLive && !hasSavedLogin()) {
-    console.warn(`[warn] BROKERBAY_MODE=live but no saved login at ${brokerbayPaths().statePath}. Run: npm run brokerbay:login`);
+    console.warn(`[warn] BROKERBAY_MODE=live but no sign-in is set up (${brokerbayPaths().profileDir}). Set BROKERBAY_EMAIL and BROKERBAY_PASSWORD, or run npm run brokerbay:login.`);
   }
   console.log(`[brokerbay] mode: ${c.BROKERBAY_MODE}${c.brokerbayLive ? "" : " (nothing is sent to BrokerBay)"}`);
 
   startWorker();
+  await scheduleKeepalive(15_000);
+  await scheduleRecurring("brokerbay-digest-morning");
+  await scheduleRecurring("brokerbay-digest-evening");
   await scheduleStatusSync(30_000);
   await startShowingBotPolling();
 

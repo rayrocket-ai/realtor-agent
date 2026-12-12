@@ -1,8 +1,23 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { config } from "../config.js";
 import { mapsClient } from "../channels/maps.js";
-import { brokerBayClient, type BrokerBayListing, type DayAvailability } from "../channels/brokerbay/client.js";
-import { BrokerBayNotVerified, BrokerBaySessionExpired } from "../channels/brokerbay/errors.js";
+import {
+  BROKERBAY_SECTIONS,
+  brokerBayClient,
+  listingWritesAvailable,
+  requireOp,
+  type BrokerBayListing,
+  type BrokerBaySection,
+  type DayAvailability,
+  type ListingSettings,
+  type ListingSettingsPatch,
+  type SellerContact,
+  type WeeklyAvailability,
+} from "../channels/brokerbay/client.js";
+import { BrokerBayNotDiscovered, BrokerBayNotVerified, BrokerBaySessionExpired } from "../channels/brokerbay/errors.js";
+import { addressMatches } from "../feedback/engine.js";
+import { routeForDay, listingSideForDay } from "./day.js";
+import { sellerShowingsLink, syncIncoming } from "./listing-side.js";
 import { findFreeSlots } from "../channels/gcal/client.js";
 import { getShowingDetails, searchListingsByAddress } from "../listings/reso.js";
 import {
@@ -15,10 +30,14 @@ import {
   type StopInput,
 } from "../showings/scheduler.js";
 import { renderTourSummaryHtml, renderTourSummaryText, escapeHtml } from "../showings/summary.js";
-import type { BrokerbayListingRow, ShowingRequest } from "../db/schema.js";
+import type { BrokerbayListingRow, Listing, ShowingRequest } from "../db/schema.js";
 import { alertSessionExpired, clearSessionAlert } from "./alerts.js";
 import { confirmAndExecute, decideAction, proposeAction } from "./actions.js";
 import {
+  activeListings,
+  getListingShowing,
+  listingShowingsBetween,
+  updateListing,
   createShowingRequests,
   createTour,
   getAction,
@@ -82,10 +101,13 @@ async function withBrokerBay<T>(fn: () => Promise<T>): Promise<T | string> {
     return out;
   } catch (err) {
     if (err instanceof BrokerBaySessionExpired) {
-      await alertSessionExpired();
-      return "BROKERBAY LOGIN EXPIRED: tell Ray to run `npm run brokerbay:login` on his Mac and reply \"retry\". Don't try other BrokerBay tools until then.";
+      await alertSessionExpired(err.message);
+      return `BROKERBAY SIGN-IN FAILED (automatic sign-in couldn't fix it: ${err.message}). Tell Ray briefly; he has been alerted with details. Don't try other BrokerBay tools in this turn.`;
     }
     if (err instanceof BrokerBayNotVerified) return `NOT VERIFIED: ${err.message}`;
+    if (err instanceof BrokerBayNotDiscovered) {
+      return `NOT AVAILABLE YET: ${err.message} Tell Ray this part of BrokerBay hasn't been mapped yet (it needs the one-time discovery recording), and point him to BrokerBay for now. Try read_brokerbay for information.`;
+    }
     throw err;
   }
 }
@@ -526,8 +548,321 @@ export const showingAgentTools: OperatorTool[] = [
   },
 ];
 
+
+// ---------- listing side + anything in BrokerBay ----------
+
+async function resolveMyListing(query: string): Promise<{ listing: Listing | null; ref: string | null }> {
+  const q = query.trim();
+  const mine = await activeListings();
+  const hit =
+    mine.find((l) => l.id === q || l.brokerbayRef === q || (l.mlsNumber && l.mlsNumber.toUpperCase() === q.toUpperCase())) ??
+    mine.find((l) => addressMatches(l.propertyAddress, q));
+  if (hit) return { listing: hit, ref: hit.brokerbayRef };
+  try {
+    const bb = await brokerBayClient();
+    const list = await requireOp(bb, "listMyListings");
+    const found = (await list()).find((l) => l.ref === q || l.mlsNumber === q.toUpperCase() || addressMatches(l.address, q));
+    if (found) return { listing: null, ref: found.ref };
+  } catch {
+    /* not readable */
+  }
+  return { listing: null, ref: q.startsWith("mock:") || /^https?:\/\//.test(q) ? q : null };
+}
+
+function describeSettings(s: ListingSettings): string {
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  return [
+    `approval: ${s.approvalMode === "auto_confirm" ? "auto-confirm (go and show)" : s.approvalMode === "approval_required" ? "needs approval" : "unknown"}`,
+    s.maxDurationMin ? `max showing: ${s.maxDurationMin} min` : null,
+    s.allowOverlap != null ? `overlapping showings: ${s.allowOverlap ? "allowed" : "not allowed"}` : null,
+    s.minNoticeMinutes ? `notice: ${s.minNoticeMinutes >= 60 ? `${s.minNoticeMinutes / 60}h` : `${s.minNoticeMinutes} min`}` : null,
+    s.availability.length ? `available: ${s.availability.map((a) => `${a.days.map((d) => days[d]).join("/")} ${a.start}–${a.end}`).join("; ")}` : null,
+    s.blocks.length ? `blocked: ${s.blocks.map((b) => `${fmt(b.start)}–${fmtTime(b.end)}${b.reason ? ` (${b.reason})` : ""}`).join("; ")}` : null,
+    s.showingInstructions ? `showing instructions: ${s.showingInstructions}` : null,
+    s.accessInstructions ? `access: ${s.accessInstructions}` : null,
+    s.sellerContacts.length
+      ? `seller contacts: ${s.sellerContacts.map((c) => `${c.name} (${[c.phone, c.email].filter(Boolean).join(", ")}; notified by ${c.notifyBy.join("+") || "nothing"}${c.canApprove ? "; can approve" : ""})`).join("; ")}`
+      : "seller contacts: none",
+    s.feedbackEnabled != null ? `feedback requests: ${s.feedbackEnabled ? "on" : "off"}` : null,
+  ]
+    .filter(Boolean)
+    .map((x) => `  ${x}`)
+    .join("\n");
+}
+
+function parsePatch(input: Record<string, unknown>): { patch: ListingSettingsPatch; lines: string[] } {
+  const patch: ListingSettingsPatch = {};
+  const lines: string[] = [];
+  if (input.approval_mode === "auto_confirm" || input.approval_mode === "approval_required") {
+    patch.approvalMode = input.approval_mode;
+    lines.push(`approval → ${input.approval_mode === "auto_confirm" ? "auto-confirm (go and show)" : "needs approval"}`);
+  }
+  if (typeof input.max_duration_min === "number") {
+    patch.maxDurationMin = input.max_duration_min;
+    lines.push(`max showing → ${input.max_duration_min} min`);
+  }
+  if (typeof input.allow_overlap === "boolean") {
+    patch.allowOverlap = input.allow_overlap;
+    lines.push(`overlapping showings → ${input.allow_overlap ? "allowed" : "not allowed"}`);
+  }
+  if (typeof input.min_notice_minutes === "number") {
+    patch.minNoticeMinutes = input.min_notice_minutes;
+    lines.push(`notice → ${input.min_notice_minutes} min`);
+  }
+  if (Array.isArray(input.availability)) {
+    patch.availability = input.availability as WeeklyAvailability[];
+    lines.push(`weekly availability → ${JSON.stringify(input.availability)}`);
+  }
+  if (Array.isArray(input.add_blocks)) {
+    patch.addBlocks = (input.add_blocks as Array<Record<string, unknown>>).map((b) => ({
+      start: parseDate(b.start, "add_blocks.start"),
+      end: parseDate(b.end, "add_blocks.end"),
+      reason: b.reason ? String(b.reason) : null,
+    }));
+    for (const b of patch.addBlocks) lines.push(`block ${fmt(b.start)}–${fmtTime(b.end)}${b.reason ? ` (${b.reason})` : ""}`);
+  }
+  if (Array.isArray(input.remove_block_starts)) {
+    patch.removeBlockStarts = (input.remove_block_starts as unknown[]).map((d) => parseDate(d, "remove_block_starts"));
+    for (const d of patch.removeBlockStarts) lines.push(`remove the block starting ${fmt(d)}`);
+  }
+  if (typeof input.showing_instructions === "string") {
+    patch.showingInstructions = input.showing_instructions;
+    lines.push(`showing instructions → "${input.showing_instructions}"`);
+  }
+  if (typeof input.access_instructions === "string") {
+    patch.accessInstructions = input.access_instructions;
+    lines.push(`access instructions → "${input.access_instructions}"`);
+  }
+  if (Array.isArray(input.seller_contacts)) {
+    patch.sellerContacts = (input.seller_contacts as Array<Record<string, unknown>>).map((c) => ({
+      name: String(c.name ?? ""),
+      phone: c.phone ? String(c.phone) : null,
+      email: c.email ? String(c.email) : null,
+      notifyBy: Array.isArray(c.notify_by) ? (c.notify_by as unknown[]).map(String) : [],
+      canApprove: Boolean(c.can_approve),
+    })) as SellerContact[];
+    lines.push(`seller contacts → ${patch.sellerContacts.map((c) => `${c.name} (notified by ${c.notifyBy.join("+") || "nothing"})`).join(", ")}`);
+  }
+  if (typeof input.feedback_enabled === "boolean") {
+    patch.feedbackEnabled = input.feedback_enabled;
+    lines.push(`feedback requests → ${input.feedback_enabled ? "on" : "off"}`);
+  }
+  return { patch, lines };
+}
+
+export const brokerbayKnowledgeTools: OperatorTool[] = [
+  {
+    definition: {
+      name: "read_brokerbay",
+      description: `Read any part of BrokerBay to answer Ray's questions (read-only). Sections, as named in BrokerBay's left menu: ${BROKERBAY_SECTIONS.join(", ")}. Returns a compact digest of the data that screen loads (showings, lockboxes, activity, contacts, analytics, notifications…). Answer only from what it returns.`,
+      input_schema: {
+        type: "object",
+        properties: { section: { type: "string", enum: [...BROKERBAY_SECTIONS] } },
+        required: ["section"],
+      },
+    },
+    handler: async (_ctx, input) =>
+      withBrokerBay(async () => {
+        const bb = await brokerBayClient();
+        const read = await requireOp(bb, "readSection");
+        const r = await read(String(input.section) as BrokerBaySection);
+        return `BrokerBay ${r.section} (${r.payloadCount} data source(s)):\n${r.digest}`;
+      }),
+  },
+  {
+    definition: {
+      name: "list_my_listings",
+      description: "Ray's own listings in BrokerBay with upcoming showing requests on each.",
+      input_schema: { type: "object", properties: {} },
+    },
+    handler: async () => {
+      const upcoming = await listingShowingsBetween(new Date(), new Date(Date.now() + 14 * 86_400_000));
+      let rows: Array<{ ref: string | null; address: string; mls: string | null; id: string | null }> = [];
+      try {
+        const bb = await brokerBayClient();
+        const list = await requireOp(bb, "listMyListings");
+        rows = (await list()).map((l) => ({ ref: l.ref, address: l.address, mls: l.mlsNumber, id: null }));
+      } catch {
+        rows = (await activeListings()).map((l) => ({ ref: l.brokerbayRef, address: l.propertyAddress, mls: l.mlsNumber, id: l.id }));
+      }
+      if (!rows.length) return "No listings known yet. They appear as soon as a showing request comes in, or Ray can add them on the dashboard (My Listings).";
+      const mine = await activeListings();
+      return rows
+        .map((r) => {
+          const local = mine.find((l) => (r.ref && l.brokerbayRef === r.ref) || addressMatches(l.propertyAddress, r.address));
+          const n = local ? upcoming.filter((u) => u.listingId === local.id) : [];
+          const pending = n.filter((u) => u.status === "requested").length;
+          return `- ${r.address}${r.mls ? ` (MLS ${r.mls})` : ""} listing_ref: ${r.ref ?? local?.id ?? "?"} · ${n.length} showing(s) next 2 weeks${pending ? `, ${pending} waiting for approval` : ""}`;
+        })
+        .join("\n");
+    },
+  },
+  {
+    definition: {
+      name: "get_listing_settings",
+      description: "Showing settings on one of Ray's listings: approval mode (auto-confirm vs approval), max showing length, overlapping showings, notice, weekly availability and blocked times, showing and access instructions, seller contacts and how they're notified, feedback requests.",
+      input_schema: { type: "object", properties: { listing: { type: "string", description: "listing_ref, MLS number, or address" } }, required: ["listing"] },
+    },
+    handler: async (_ctx, input) => {
+      const { listing, ref } = await resolveMyListing(String(input.listing ?? ""));
+      if (!ref && !listing) return "I don't know that listing. Try list_my_listings.";
+      return withBrokerBay(async () => {
+        const bb = await brokerBayClient();
+        try {
+          const get = await requireOp(bb, "getListingSettings");
+          const settings = await get(ref ?? listing!.id);
+          if (listing) await updateListing(listing.id, { showingSettings: settings as unknown as Record<string, unknown>, settingsFetchedAt: new Date() });
+          return `Showing settings for ${listing?.propertyAddress ?? ref}:\n${describeSettings(settings)}`;
+        } catch (err) {
+          if (err instanceof BrokerBayNotDiscovered && listing?.showingSettings) {
+            return `Last known settings for ${listing.propertyAddress} (as of ${listing.settingsFetchedAt ? fmt(listing.settingsFetchedAt) : "?"}):\n${JSON.stringify(listing.showingSettings)}`;
+          }
+          throw err;
+        }
+      });
+    },
+  },
+  {
+    definition: {
+      name: "change_listing_settings",
+      description:
+        "PROPOSE changes to a listing's showing settings (Ray confirms before BrokerBay is changed): approval mode, max length, overlap, notice, weekly availability, blocked times, showing/access instructions, seller contacts and how they're notified, feedback requests. Never price, rooms, remarks or other listing facts: those belong to the MLS.",
+      input_schema: {
+        type: "object",
+        properties: {
+          listing: { type: "string", description: "listing_ref, MLS number, or address" },
+          approval_mode: { type: "string", enum: ["auto_confirm", "approval_required"] },
+          max_duration_min: { type: "integer" },
+          allow_overlap: { type: "boolean" },
+          min_notice_minutes: { type: "integer" },
+          availability: {
+            type: "array",
+            items: { type: "object", properties: { days: { type: "array", items: { type: "integer" } }, start: { type: "string" }, end: { type: "string" } } },
+            description: "Weekly windows; days 0=Sun…6=Sat, times HH:MM",
+          },
+          add_blocks: { type: "array", items: { type: "object", properties: { start: { type: "string" }, end: { type: "string" }, reason: { type: "string" } } } },
+          remove_block_starts: { type: "array", items: { type: "string" } },
+          showing_instructions: { type: "string" },
+          access_instructions: { type: "string" },
+          seller_contacts: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+                phone: { type: "string" },
+                email: { type: "string" },
+                notify_by: { type: "array", items: { type: "string", enum: ["sms", "email"] } },
+                can_approve: { type: "boolean" },
+              },
+            },
+          },
+          feedback_enabled: { type: "boolean" },
+        },
+        required: ["listing"],
+      },
+    },
+    handler: async (ctx, input) => {
+      const { listing, ref } = await resolveMyListing(String(input.listing ?? ""));
+      if (!ref && !listing) return "I don't know that listing. Try list_my_listings.";
+      const { patch, lines } = parsePatch(input);
+      if (!lines.length) return "No changes given.";
+      const address = listing?.propertyAddress ?? ref!;
+      const bb = await brokerBayClient();
+      if (!listingWritesAvailable(bb)) {
+        return `NOT AVAILABLE YET: changing listing settings from here needs the BrokerBay discovery recording. Give Ray the exact changes to make in BrokerBay himself:\n${lines.map((l) => `- ${l}`).join("\n")}`;
+      }
+      const action = await proposeAction({
+        chatKey: ctx.chatKey,
+        kind: "update_listing_settings",
+        payload: { listingRef: ref ?? listing!.id, listingId: listing?.id ?? null, address, patch: JSON.parse(JSON.stringify(patch)) },
+        summary: `Change showing settings on ${address}:\n${lines.map((l) => `• ${l}`).join("\n")}`,
+        summaryHtml: `<b>Change showing settings on ${escapeHtml(address)}:</b>\n${lines.map((l) => `• ${escapeHtml(l)}`).join("\n")}`,
+      });
+      ctx.proposedActionIds.push(action.id);
+      return `PROPOSED (action_id ${action.id}); Ray gets the change list to confirm. Nothing changed yet.`;
+    },
+  },
+  {
+    definition: {
+      name: "list_showing_requests_on_my_listings",
+      description: "Showings other agents booked or requested on Ray's listings (default: next 14 days), with agent, brokerage, phone, status, and request ids.",
+      input_schema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } } },
+    },
+    handler: async (_ctx, input) => {
+      await syncIncoming().catch(() => null); // freshest data when BrokerBay is readable
+      const from = input.from ? parseDate(input.from, "from") : new Date(Date.now() - 3_600_000);
+      const to = input.to ? parseDate(input.to, "to") : new Date(Date.now() + 14 * 86_400_000);
+      const rows = await listingShowingsBetween(from, to);
+      if (!rows.length) return "No showings on your listings in that range.";
+      const byId = new Map((await activeListings()).map((l) => [l.id, l]));
+      return rows
+        .map(
+          (r) =>
+            `- [${r.status}] ${byId.get(r.listingId)?.propertyAddress ?? "listing"} ${r.startsAt ? fmt(r.startsAt) : "?"}${r.durationMin ? ` (${r.durationMin} min)` : ""} · ${[r.agentName, r.agentBrokerage, r.agentPhone].filter(Boolean).join(" · ") || "agent unknown"} (request_id ${r.id})`,
+        )
+        .join("\n");
+    },
+  },
+  {
+    definition: {
+      name: "respond_to_showing_request",
+      description: "PROPOSE answering a showing request on one of Ray's listings: approve, deny, or suggest another time (with an optional message to the showing agent). Ray confirms before BrokerBay is touched.",
+      input_schema: {
+        type: "object",
+        properties: {
+          request_id: { type: "string" },
+          decision: { type: "string", enum: ["approve", "deny", "suggest"] },
+          suggested_start: { type: "string", description: "ISO 8601, for suggest" },
+          message: { type: "string" },
+        },
+        required: ["request_id", "decision"],
+      },
+    },
+    handler: async (ctx, input) => {
+      const row = await getListingShowing(String(input.request_id ?? ""));
+      if (!row) return "No such request id. Use list_showing_requests_on_my_listings.";
+      const bb = await brokerBayClient();
+      if (!listingWritesAvailable(bb) || !row.brokerbayRef) {
+        return `NOT AVAILABLE YET: answering requests from here needs the BrokerBay discovery recording. Ray can ${input.decision} it in BrokerBay: ${sellerShowingsLink()}`;
+      }
+      const decision = String(input.decision);
+      const suggested = decision === "suggest" ? parseDate(input.suggested_start, "suggested_start") : null;
+      const what = decision === "approve" ? "Approve" : decision === "deny" ? "Deny" : `Suggest ${fmt(suggested!)} instead of`;
+      const action = await proposeAction({
+        chatKey: ctx.chatKey,
+        kind: "respond_showing",
+        payload: { listingShowingId: row.id, decision, suggestedStart: suggested?.toISOString() ?? null, message: input.message ? String(input.message) : null },
+        summary: `${what} ${row.agentName ?? "the"} showing${row.startsAt ? ` on ${fmt(row.startsAt)}` : ""}?${input.message ? `\nMessage: ${input.message}` : ""}`,
+      });
+      ctx.proposedActionIds.push(action.id);
+      return `PROPOSED (action_id ${action.id}); Ray confirms before anything is sent.`;
+    },
+  },
+  {
+    definition: {
+      name: "route_my_day",
+      description: "Ray's showings for a day (the bot's bookings plus anything booked directly in BrokerBay) in time order, with drive times, too-tight gaps flagged, a Google Maps route link, and the showings other agents have on his listings that day.",
+      input_schema: {
+        type: "object",
+        properties: { date: { type: "string", description: "YYYY-MM-DD (default today)" }, origin: { type: "string" } },
+      },
+    },
+    handler: async (_ctx, input) => {
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(String(input.date ?? "")) ? String(input.date) : dayOf(new Date());
+      const route = await routeForDay(date, String(input.origin ?? "").trim() || config().OFFICE_ADDRESS);
+      const theirs = await listingSideForDay(date);
+      return [`Your showings ${date}:`, route, theirs.length ? `\nOn your listings:\n${theirs.join("\n")}` : ""].join("\n").trim();
+    },
+  },
+];
+
+function allOperatorTools(): OperatorTool[] {
+  return [...showingAgentTools, ...brokerbayKnowledgeTools];
+}
+
 export function showingToolDefinitions(): Anthropic.Tool[] {
-  return showingAgentTools.map((t) => t.definition);
+  return allOperatorTools().map((t) => t.definition);
 }
 
 export async function executeShowingTool(
@@ -535,7 +870,7 @@ export async function executeShowingTool(
   ctx: OperatorContext,
   input: Record<string, unknown>,
 ): Promise<{ result: string; isError: boolean }> {
-  const tool = showingAgentTools.find((t) => t.definition.name === name);
+  const tool = allOperatorTools().find((t) => t.definition.name === name);
   if (!tool) return { result: `Unknown tool: ${name}`, isError: true };
   try {
     return { result: await tool.handler(ctx, input), isError: false };

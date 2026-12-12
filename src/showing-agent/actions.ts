@@ -5,7 +5,13 @@
  * what was proposed, who confirmed it and how, and what happened.
  */
 import { config } from "../config.js";
-import { brokerBayClient, type ShowingRequestInput, type ShowingRequestOutcome } from "../channels/brokerbay/client.js";
+import {
+  brokerBayClient,
+  requireOp,
+  type ListingSettingsPatch,
+  type ShowingRequestInput,
+  type ShowingRequestOutcome,
+} from "../channels/brokerbay/client.js";
 import { BrokerBayNotDiscovered, BrokerBayNotVerified, BrokerBaySessionExpired } from "../channels/brokerbay/errors.js";
 import { createEvent, deleteEvent, updateEvent } from "../channels/gcal/client.js";
 import { nearestAllowedStarts } from "../showings/scheduler.js";
@@ -15,6 +21,10 @@ import { alertSessionExpired, clearSessionAlert } from "./alerts.js";
 import {
   createAction,
   getAction,
+  getListingById,
+  getListingShowing,
+  updateListing,
+  updateListingShowing,
   getTour,
   listingsByRefs,
   openActions,
@@ -28,7 +38,7 @@ import {
 
 export const ACTION_TTL_MS = 24 * 60 * 60 * 1000;
 
-export type ActionKind = "book_tour" | "cancel_showing" | "reschedule_showing";
+export type ActionKind = "book_tour" | "cancel_showing" | "reschedule_showing" | "respond_showing" | "update_listing_settings";
 export type DecidedVia = "telegram_button" | "dashboard" | "cli" | "chat_reply" | "auto";
 
 export interface ActionReport {
@@ -167,7 +177,11 @@ export async function executeAction(id: string): Promise<ActionReport> {
           ? await runCancel(claimed)
           : claimed.kind === "reschedule_showing"
             ? await runReschedule(claimed)
-            : { ok: false, text: `Unknown action kind ${claimed.kind}` };
+            : claimed.kind === "respond_showing"
+              ? await runRespond(claimed)
+              : claimed.kind === "update_listing_settings"
+                ? await runUpdateSettings(claimed)
+                : { ok: false, text: `Unknown action kind ${claimed.kind}` };
   } catch (err) {
     report = await handleRunError(err);
   }
@@ -182,14 +196,20 @@ export async function executeAction(id: string): Promise<ActionReport> {
 
 async function handleRunError(err: unknown): Promise<ActionReport> {
   if (err instanceof BrokerBaySessionExpired) {
-    await alertSessionExpired();
+    await alertSessionExpired(err.message);
     return {
       ok: false,
       retryable: true,
-      text: "BrokerBay sign-in expired before I could finish. Run `npm run brokerbay:login` on the Mac, then reply \"retry\". Nothing else was sent.",
+      text: `I couldn't get into BrokerBay to finish this (${err.message}). Nothing was sent. Reply "retry" once it's sorted and I'll pick up where I stopped.`,
     };
   }
   if (err instanceof BrokerBayNotVerified) return { ok: false, text: err.message };
+  if (err instanceof BrokerBayNotDiscovered) {
+    return {
+      ok: false,
+      text: `I can't do that in BrokerBay from here yet: that screen hasn't been mapped (it needs the one-time discovery recording). Nothing was changed. You can do it in BrokerBay directly: ${config().BROKERBAY_URL}`,
+    };
+  }
   return { ok: false, text: `Something went wrong: ${(err as Error).message}` };
 }
 
@@ -250,8 +270,8 @@ async function runBookTour(action: PendingAction): Promise<ActionReport> {
         o = await bb.requestShowing(input(r));
       } catch (err) {
         if (err instanceof BrokerBaySessionExpired) {
-          await alertSessionExpired();
-          stopReason = "BrokerBay sign-in expired partway through. The stops below marked planned were NOT sent. Run `npm run brokerbay:login` on the Mac, then reply \"retry\".";
+          await alertSessionExpired((err as Error).message);
+          stopReason = "I lost the BrokerBay sign-in partway through and couldn't get back in. The stops marked planned were NOT sent. Reply \"retry\" to send them.";
           break;
         }
         if (err instanceof BrokerBayNotVerified) {
@@ -382,4 +402,55 @@ export async function expireStaleActions(): Promise<number> {
     }
   }
   return n;
+}
+
+// ---------- listing side ----------
+
+/** Turn the JSON-stored settings patch back into dates. */
+export function revivePatch(raw: Record<string, unknown>): ListingSettingsPatch {
+  const p = { ...raw } as ListingSettingsPatch & Record<string, unknown>;
+  if (Array.isArray(raw.addBlocks)) {
+    p.addBlocks = (raw.addBlocks as Array<{ start: string; end: string; reason: string | null }>).map((b) => ({
+      start: new Date(b.start),
+      end: new Date(b.end),
+      reason: b.reason ?? null,
+    }));
+  }
+  if (Array.isArray(raw.removeBlockStarts)) p.removeBlockStarts = (raw.removeBlockStarts as string[]).map((d) => new Date(d));
+  return p;
+}
+
+async function runRespond(action: PendingAction): Promise<ActionReport> {
+  const row = await getListingShowing(String(action.payload.listingShowingId));
+  if (!row) return { ok: false, text: "That showing request no longer exists." };
+  if (!row.brokerbayRef) return { ok: false, text: "I don't have BrokerBay's reference for that request, so it has to be answered in BrokerBay directly." };
+  const listing = await getListingById(row.listingId);
+  const decision = String(action.payload.decision ?? "approve");
+  const bb = await brokerBayClient();
+  const respond = await requireOp(bb, "respondToShowing");
+  const message = action.payload.message ? String(action.payload.message) : null;
+  const res =
+    decision === "suggest"
+      ? await respond(row.brokerbayRef, { kind: "suggest", startsAt: new Date(String(action.payload.suggestedStart)), message })
+      : await respond(row.brokerbayRef, { kind: decision === "deny" ? "deny" : "approve", message });
+  if (!res.ok) return { ok: false, text: `BrokerBay didn't accept that: ${res.message}` };
+  if (decision === "approve") await updateListingShowing(row.id, { status: "confirmed" });
+  if (decision === "deny") await updateListingShowing(row.id, { status: "declined" });
+  const what = decision === "approve" ? "✅ Approved" : decision === "deny" ? "❌ Denied" : "🕓 Suggested a new time for";
+  return { ok: true, text: `${what} ${row.agentName ?? "the"} showing on ${listing?.propertyAddress ?? "your listing"}${row.startsAt ? ` (${fmt(row.startsAt)})` : ""}. ${res.message}` };
+}
+
+async function runUpdateSettings(action: PendingAction): Promise<ActionReport> {
+  const listingRef = String(action.payload.listingRef ?? "");
+  const patch = revivePatch((action.payload.patch ?? {}) as Record<string, unknown>);
+  const bb = await brokerBayClient();
+  const update = await requireOp(bb, "updateListingSettings");
+  const res = await update(listingRef, patch);
+  if (!res.ok) return { ok: false, text: `BrokerBay didn't save it: ${res.message}` };
+  if (action.payload.listingId) {
+    const get = bb.getListingSettings?.bind(bb);
+    const fresh = get ? await get(listingRef).catch(() => null) : null;
+    if (fresh) await updateListing(String(action.payload.listingId), { showingSettings: fresh as unknown as Record<string, unknown>, settingsFetchedAt: new Date() });
+  }
+  return { ok: true, text: `✅ Showing settings updated on ${action.payload.address ?? listingRef}. ${res.message}` };
 }

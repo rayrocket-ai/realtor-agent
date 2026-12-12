@@ -65,8 +65,8 @@ describe("lookup_listing", () => {
     bb.expired = true;
     const first = await executeShowingTool("lookup_listing", ctx(), { query: "N1234567" });
     await executeShowingTool("lookup_listing", ctx(), { query: "N1234567" });
-    expect(first.result).toMatch(/^BROKERBAY LOGIN EXPIRED/);
-    expect(sent.filter((s) => /brokerbay:login/.test(s.msg.text))).toHaveLength(1);
+    expect(first.result).toMatch(/^BROKERBAY SIGN-IN FAILED/);
+    expect(sent.filter((s) => /couldn't sign back in to BrokerBay/.test(s.msg.text))).toHaveLength(1);
   });
 });
 

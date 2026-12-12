@@ -89,6 +89,105 @@ export interface MyShowing {
   lockboxCode: string | null;
 }
 
+/** BrokerBay screens, by the labels in its left menu (Brokerage, Dashboard, Lockboxes, My Activities, Showings, My Favorites, Analytics, Contacts). */
+export const BROKERBAY_SECTIONS = [
+  "dashboard",
+  "brokerage",
+  "open_houses",
+  "haves_wants",
+  "lockboxes",
+  "activities",
+  "showings_buyer",
+  "showings_seller",
+  "favorites",
+  "analytics",
+  "contacts",
+  "notifications",
+] as const;
+export type BrokerBaySection = (typeof BROKERBAY_SECTIONS)[number];
+
+export interface SectionRead {
+  section: BrokerBaySection;
+  url: string;
+  /** Compact JSON digest of what the screen loaded. */
+  digest: string;
+  payloadCount: number;
+}
+
+/** A showing other agents booked on one of Ray's listings. */
+export interface IncomingShowing {
+  brokerbayRef: string | null;
+  listingRef: string | null;
+  mlsNumber: string | null;
+  address: string;
+  startsAt: Date;
+  durationMin: number | null;
+  status: ShowingStatus | null;
+  agentName: string | null;
+  agentBrokerage: string | null;
+  agentPhone: string | null;
+  agentEmail: string | null;
+  note: string | null;
+}
+
+export interface MyListing {
+  ref: string;
+  address: string;
+  mlsNumber: string | null;
+  status: string | null;
+  listPrice: number | null;
+}
+
+export interface SellerContact {
+  name: string;
+  phone: string | null;
+  email: string | null;
+  /** How BrokerBay notifies this person about bookings: "sms", "email". */
+  notifyBy: string[];
+  /** Can accept/deny requests themselves. */
+  canApprove: boolean;
+}
+
+export interface WeeklyAvailability {
+  days: number[]; // 0=Sun … 6=Sat
+  start: string; // "HH:MM"
+  end: string;
+}
+
+/** Showing settings on one of Ray's listings. Listing facts (price, rooms, remarks) are NOT here: the MLS owns them. */
+export interface ListingSettings {
+  listingRef: string;
+  approvalMode: "auto_confirm" | "approval_required" | null;
+  maxDurationMin: number | null;
+  allowOverlap: boolean | null;
+  minNoticeMinutes: number | null;
+  availability: WeeklyAvailability[];
+  blocks: Array<{ start: Date; end: Date; reason: string | null }>;
+  showingInstructions: string | null;
+  accessInstructions: string | null;
+  sellerContacts: SellerContact[];
+  feedbackEnabled: boolean | null;
+}
+
+export interface ListingSettingsPatch {
+  approvalMode?: "auto_confirm" | "approval_required";
+  maxDurationMin?: number;
+  allowOverlap?: boolean;
+  minNoticeMinutes?: number;
+  availability?: WeeklyAvailability[];
+  addBlocks?: Array<{ start: Date; end: Date; reason: string | null }>;
+  removeBlockStarts?: Date[];
+  showingInstructions?: string;
+  accessInstructions?: string;
+  sellerContacts?: SellerContact[];
+  feedbackEnabled?: boolean;
+}
+
+export type ShowingResponse =
+  | { kind: "approve"; message?: string | null }
+  | { kind: "deny"; message?: string | null }
+  | { kind: "suggest"; startsAt: Date; message?: string | null };
+
 export type LoginState =
   | { status: "ready" }
   | { status: "needs_login"; message: string }
@@ -107,6 +206,33 @@ export interface BrokerBayClient {
   listMyShowings(from: Date, to: Date): Promise<MyShowing[]>;
   /** BrokerBay's native multi-listing tour, when available. */
   bookTour?(input: { name: string | null; stops: ShowingRequestInput[] }): Promise<TourOutcome>;
+
+  // --- Anything else in BrokerBay (read-only) ---
+  readSection?(section: BrokerBaySection): Promise<SectionRead>;
+
+  // --- Ray's own listings (listing side) ---
+  listIncomingShowings?(from: Date, to: Date): Promise<IncomingShowing[]>;
+  listMyListings?(): Promise<MyListing[]>;
+  getListingSettings?(listingRef: string): Promise<ListingSettings>;
+  updateListingSettings?(listingRef: string, patch: ListingSettingsPatch): Promise<{ ok: boolean; message: string }>;
+  respondToShowing?(brokerbayRef: string, response: ShowingResponse): Promise<{ ok: boolean; message: string }>;
+
+  /** Which write operations work right now (live writes on the listing side need the discovery recording). */
+  capabilities?(): { listingWrites: boolean };
+}
+
+/** Get an optional operation or throw BrokerBayNotDiscovered. */
+export async function requireOp<K extends keyof BrokerBayClient>(client: BrokerBayClient, name: K): Promise<NonNullable<BrokerBayClient[K]>> {
+  const fn = client[name];
+  if (typeof fn !== "function") {
+    const { BrokerBayNotDiscovered } = await import("./errors.js");
+    throw new BrokerBayNotDiscovered(String(name));
+  }
+  return (fn as (...a: unknown[]) => unknown).bind(client) as NonNullable<BrokerBayClient[K]>;
+}
+
+export function listingWritesAvailable(client: BrokerBayClient): boolean {
+  return client.capabilities?.().listingWrites ?? false;
 }
 
 let override: BrokerBayClient | undefined;

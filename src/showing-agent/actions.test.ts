@@ -80,10 +80,10 @@ describe("pending actions", () => {
     bb.expired = true;
     const r = await confirmAndExecute(id, "telegram_button", "111");
     expect(r.ok).toBe(false);
-    expect(r.text).toMatch(/brokerbay:login/);
+    expect(r.text).toMatch(/couldn't get into BrokerBay/);
     expect(state.actions[0]!.status).toBe("confirmed");
     expect(state.requests.every((x) => x.status === "planned")).toBe(true);
-    expect(sent.some((m) => /sign-in expired/.test(m.text))).toBe(true);
+    expect(sent.some((m) => /couldn't sign back in to BrokerBay/.test(m.text))).toBe(true);
 
     bb.expired = false;
     const retry = await confirmAndExecute(id, "chat_reply", "111");

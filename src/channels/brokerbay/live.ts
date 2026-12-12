@@ -9,27 +9,50 @@
  * trace.zip shows the real DOM; override any locator with BROKERBAY_SELECTORS_JSON.
  * Every failed step leaves a screenshot + HTML in BROKERBAY_DATA_DIR/debug.
  */
+import fs from "node:fs/promises";
+import path from "node:path";
 import type { Locator, Page } from "playwright-core";
 import { config } from "../../config.js";
 import { localWallTimeToUtc } from "./parse.js";
 import type { TimeWindow } from "../../showings/scheduler.js";
 import { BrokerBayNotDiscovered, BrokerBayNotVerified, BrokerBaySessionExpired } from "./errors.js";
-import { isLoginUrl, sharedBrokerBaySession, type BrokerBaySession } from "./session.js";
+import { brokerbayPaths, isLoginUrl, sharedBrokerBaySession, type BrokerBaySession } from "./session.js";
+import { autoLogin } from "./login.js";
+import { digestJson, extractShowings, type ExtractedShowing } from "./extract.js";
+import { redact } from "../../discovery/har.js";
 import {
   blankListing,
   parseMaxDurationMinutes,
   parseNoticeMinutes,
   type BrokerBayClient,
   type BrokerBayListing,
+  type BrokerBaySection,
   type DayAvailability,
+  type IncomingShowing,
+  type ListingSettings,
+  type ListingSettingsPatch,
   type LoginState,
+  type MyListing,
   type MyShowing,
+  type SectionRead,
+  type ShowingResponse,
   type ShowingRequestInput,
   type ShowingRequestOutcome,
 } from "./client.js";
 
 export interface Selectors {
   bbLoggedInMarker: string;
+  loginEmail: string;
+  loginPassword: string;
+  loginCode: string;
+  loginSubmit: string;
+  loginHoneywellChoice: string;
+  loginErrorPattern: string;
+  /** Sidebar link by its label; {label} is replaced. */
+  navItem: string;
+  /** A tab inside a page by its label; {label} is replaced. */
+  tabItem: string;
+  notificationsButton: string;
   bbSearch: string;
   bbSearchResult: string;
   bbListingAddress: string;
@@ -54,8 +77,18 @@ export interface Selectors {
 }
 
 export const DEFAULT_SELECTORS: Selectors = {
-  bbLoggedInMarker: 'input[placeholder*="search" i], [aria-label*="search" i], :text-matches("dashboard|my showings|schedule", "i")',
-  bbSearch: 'input[placeholder*="search" i], input[aria-label*="search" i], input[type="search"]',
+  // From the real app: the top search bar says "Search listings or agents…", the sidebar has "My Activities" and "Lockboxes".
+  bbLoggedInMarker: 'input[placeholder*="Search listings or agents" i], a:has-text("My Activities"), a:has-text("Lockboxes")',
+  loginEmail: 'input[type="email"], input[autocomplete="username"], input[name*="email" i], input[id*="email" i], input[name*="user" i]',
+  loginPassword: 'input[type="password"]',
+  loginCode: 'input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="code" i], input[id*="code" i], input[placeholder*="code" i]',
+  loginSubmit: 'button[type="submit"], input[type="submit"], button:has-text("Continue"), button:has-text("Next"), button:has-text("Sign in"), button:has-text("Sign In"), button:has-text("Log in"), button:has-text("Login"), button:has-text("Verify")',
+  loginHoneywellChoice: 'button:has-text("Honeywell"), a:has-text("Honeywell"), button:has-text("Supra"), a:has-text("Supra")',
+  loginErrorPattern: "(incorrect|invalid|wrong) (e-?mail|password|credentials|username|code)|account (is |has been )?(locked|disabled|suspended)|too many (failed )?attempts",
+  navItem: 'nav a:has-text("{label}"), aside a:has-text("{label}"), [class*="sidebar" i] a:has-text("{label}"), [class*="menu" i] a:has-text("{label}"), a:text-is("{label}")',
+  tabItem: '[role="tab"]:has-text("{label}"), a:text-is("{label}"), button:text-is("{label}"), li:text-is("{label}")',
+  notificationsButton: '[aria-label*="notification" i], button:has([class*="bell" i]), [class*="notification" i] button, [class*="notification" i] a',
+  bbSearch: 'input[placeholder*="Search listings or agents" i], input[placeholder*="search" i], input[aria-label*="search" i], input[type="search"]',
   bbSearchResult: '[role="option"], [role="listbox"] li, [class*="result" i] a, [class*="result" i] li, [class*="suggestion" i] li',
   bbListingAddress: 'h1, [class*="address" i]',
   bbListingAgent: '[class*="agent" i]',
@@ -159,14 +192,70 @@ const notOk = (message: string): ShowingRequestOutcome => ({
   message,
 });
 
+/** How to reach each section: a known route, or the sidebar label (+ tab) seen in the real app. */
+export const SECTION_NAV: Record<BrokerBaySection, { route?: string; label?: string; tab?: string }> = {
+  dashboard: { label: "Dashboard" },
+  brokerage: { label: "Brokerage", tab: "Listings" },
+  open_houses: { label: "Brokerage", tab: "Open Houses" },
+  haves_wants: { label: "Brokerage", tab: "Haves / Wants" },
+  lockboxes: { label: "Lockboxes" },
+  activities: { label: "My Activities" },
+  showings_buyer: { route: "#/my_business/showings/buyer", label: "Showings" },
+  showings_seller: { route: "#/my_business/showings/seller", label: "Showings" },
+  favorites: { label: "My Favorites" },
+  analytics: { label: "Analytics" },
+  contacts: { label: "Contacts" },
+  notifications: {},
+};
+
+function sectionNav(section: BrokerBaySection): { route?: string; label?: string; tab?: string } {
+  const base = SECTION_NAV[section];
+  const json = config().BROKERBAY_ROUTES_JSON.trim();
+  if (!json) return base;
+  try {
+    const routes = JSON.parse(json) as Record<string, string>;
+    return routes[section] ? { ...base, route: routes[section] } : base;
+  } catch {
+    return base;
+  }
+}
+
+function apiHosts(): string[] {
+  return config().BROKERBAY_API_HOSTS.split(",").map((h) => h.trim()).filter(Boolean);
+}
+
+export interface CapturedPayload {
+  url: string;
+  json: unknown;
+}
+
+export interface LastLogin {
+  at: string;
+  ok: boolean;
+  reason: string | null;
+  steps: string[];
+}
+
+const MIN_LOGIN_GAP_MS = 2 * 60_000;
+
 export class UiBrokerBayClient implements BrokerBayClient {
   private readonly sel: Selectors;
+  /** Set after a refused password / locked account: no more attempts until the bot restarts with fixed credentials. */
+  private fatalLogin: string | null = null;
+  private lastLoginAttempt = 0;
+  lastLogin: LastLogin | null = null;
 
   constructor(
     private readonly session: BrokerBaySession = sharedBrokerBaySession(),
     selectors?: Selectors,
+    private readonly fetchCode: (since: Date) => Promise<string | null> = async (since) =>
+      (await import("../../showing-agent/login-code.js")).waitForLoginCode(since),
   ) {
     this.sel = selectors ?? loadSelectors(config().BROKERBAY_SELECTORS_JSON);
+  }
+
+  capabilities(): { listingWrites: boolean } {
+    return { listingWrites: false };
   }
 
   private async visible(page: Page, selector: string, timeout = 2_500): Promise<Locator | null> {
@@ -191,20 +280,168 @@ export class UiBrokerBayClient implements BrokerBayClient {
     if (new RegExp(this.sel.bbNotVerifiedPattern, "i").test(body)) throw new BrokerBayNotVerified();
   }
 
+  private async inApp(page: Page): Promise<boolean> {
+    return !isLoginUrl(page.url()) && Boolean(await this.visible(page, this.sel.bbLoggedInMarker, 6_000));
+  }
+
+  /** Sign in by itself (Honeywell email + password; code from Gmail/text/chat if asked). Caller holds the lock. */
+  private async heal(page: Page): Promise<{ ok: boolean; reason: string | null }> {
+    const c = config();
+    if (!c.brokerbayAutoLogin) return { ok: false, reason: "Automatic sign-in isn't set up (BROKERBAY_EMAIL / BROKERBAY_PASSWORD)." };
+    if (this.fatalLogin) return { ok: false, reason: this.fatalLogin };
+    if (Date.now() - this.lastLoginAttempt < MIN_LOGIN_GAP_MS) return { ok: false, reason: "A sign-in attempt just failed; waiting before trying again." };
+    this.lastLoginAttempt = Date.now();
+    const res = await autoLogin(page, this.sel, {
+      appUrl: c.BROKERBAY_URL,
+      email: c.BROKERBAY_EMAIL,
+      password: c.BROKERBAY_PASSWORD,
+      fetchCode: this.fetchCode,
+    });
+    this.lastLogin = { at: new Date().toISOString(), ok: res.ok, reason: res.ok ? null : res.reason, steps: res.steps };
+    if (res.ok) {
+      await this.session.backup();
+      console.log(`[brokerbay] signed in automatically (${res.steps.join(" → ") || "session still valid"})`);
+      return { ok: true, reason: null };
+    }
+    if (res.fatal) this.fatalLogin = res.reason;
+    const where = await this.session.dump("auto-login");
+    return { ok: false, reason: `${res.reason} (screenshot: ${where}.png)` };
+  }
+
+  /** Run an operation; if BrokerBay sent us to sign-in, sign back in and run it once more. */
+  private withSession<T>(fn: (page: Page) => Promise<T>): Promise<T> {
+    return this.session.lock.run(async () => {
+      const page = await this.session.page();
+      try {
+        return await fn(page);
+      } catch (err) {
+        if (!(err instanceof BrokerBaySessionExpired)) throw err;
+        const healed = await this.heal(page);
+        if (!healed.ok) throw new BrokerBaySessionExpired(`BrokerBay sign-in failed: ${healed.reason}`);
+        return fn(page);
+      }
+    });
+  }
+
   async ensureLoggedIn(): Promise<LoginState> {
     return this.session.lock.run(async () => {
       try {
         const page = await this.session.page();
         await page.goto(config().BROKERBAY_URL, { waitUntil: "domcontentloaded" }).catch(() => {});
         await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => {});
-        if (isLoginUrl(page.url()) || !(await this.visible(page, this.sel.bbLoggedInMarker, 8_000))) {
-          return { status: "needs_login", message: "BrokerBay sign-in expired. Run `npm run brokerbay:login` on the Mac." };
-        }
-        return { status: "ready" };
+        if (await this.inApp(page)) return { status: "ready" };
+        const healed = await this.heal(page);
+        return healed.ok ? { status: "ready" } : { status: "needs_login", message: healed.reason ?? "BrokerBay sign-in needed." };
       } catch (err) {
         return { status: "error", message: (err as Error).message };
       }
     });
+  }
+
+  /** Open a section the way a person would (route, else sidebar label, then tab) and capture the JSON it loads. */
+  private async captureSection(page: Page, section: BrokerBaySection): Promise<{ url: string; payloads: CapturedPayload[] }> {
+    const payloads: CapturedPayload[] = [];
+    const hosts = apiHosts();
+    const onResponse = async (res: import("playwright-core").Response) => {
+      try {
+        const host = new URL(res.url()).hostname;
+        if (!hosts.some((h) => host === h || host.endsWith(`.${h}`))) return;
+        if (!(res.headers()["content-type"] ?? "").includes("json") || res.status() >= 400) return;
+        payloads.push({ url: res.url(), json: await res.json() });
+      } catch {
+        /* body unavailable */
+      }
+    };
+    page.on("response", onResponse);
+    try {
+      const base = config().BROKERBAY_URL.replace(/\/$/, "");
+      const nav = sectionNav(section);
+      if (!page.url().startsWith(base)) await page.goto(base, { waitUntil: "domcontentloaded" });
+      await this.guard(page);
+      if (section === "notifications") {
+        const bell = await this.visible(page, this.sel.notificationsButton, 4_000);
+        if (bell) await bell.click();
+      } else if (nav.route) {
+        await page.goto(`${base}/${nav.route.replace(/^\//, "")}`, { waitUntil: "domcontentloaded" });
+      } else if (nav.label) {
+        const link = await this.visible(page, this.sel.navItem.replaceAll("{label}", nav.label), 6_000);
+        if (!link) await this.fail(`nav-${section}`, `menu item "${nav.label}" not found`);
+        await link!.click();
+      }
+      await page.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
+      if (nav.tab) {
+        const tab = await this.visible(page, this.sel.tabItem.replaceAll("{label}", nav.tab), 4_000);
+        if (tab) {
+          await tab.click();
+          await page.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
+        }
+      }
+      await page.waitForTimeout(1_500);
+      await this.guard(page);
+      return { url: page.url(), payloads };
+    } finally {
+      page.off("response", onResponse);
+    }
+  }
+
+  async readSection(section: BrokerBaySection): Promise<SectionRead> {
+    return this.withSession(async (page) => {
+      const { url, payloads } = await this.captureSection(page, section);
+      const digest = payloads.length
+        ? payloads.map((p) => `# ${new URL(p.url).pathname}\n${digestJson(p.json, 3_000)}`).join("\n").slice(0, 12_000)
+        : `(The ${section} screen loaded no data I could read. Screenshot: ${await this.session.dump(`read-${section}`)}.png)`;
+      return { section, url, digest, payloadCount: payloads.length };
+    });
+  }
+
+  private async showingsFrom(section: BrokerBaySection): Promise<ExtractedShowing[]> {
+    return this.withSession(async (page) => {
+      const { payloads } = await this.captureSection(page, section);
+      const found = payloads.flatMap((p) => extractShowings(p.json));
+      if (!found.length && payloads.length) {
+        // Keep a redacted sample so the field mapping can be calibrated, then report "not mapped".
+        const dir = brokerbayPaths().debugDir;
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(path.join(dir, `${section}-${Date.now()}.json`), JSON.stringify(payloads.map((p) => ({ url: p.url, json: redact(p.json) })), null, 2)).catch(() => {});
+        throw new BrokerBayNotDiscovered(`read ${section}`);
+      }
+      return found;
+    });
+  }
+
+  async listMyShowings(from: Date, to: Date): Promise<MyShowing[]> {
+    const rows = await this.showingsFrom("showings_buyer");
+    return rows
+      .filter((r) => r.startsAt >= from && r.startsAt <= to && r.ref)
+      .map((r) => ({
+        brokerbayRef: r.ref!,
+        listingRef: r.listingRef,
+        address: r.address,
+        startsAt: r.startsAt,
+        status: r.status ?? "requested",
+        accessInstructions: r.accessInstructions,
+        lockboxCode: null,
+      }));
+  }
+
+  async listIncomingShowings(from: Date, to: Date): Promise<IncomingShowing[]> {
+    const rows = await this.showingsFrom("showings_seller");
+    return rows
+      .filter((r) => r.startsAt >= from && r.startsAt <= to)
+      .map((r) => ({
+        brokerbayRef: r.ref,
+        listingRef: r.listingRef,
+        mlsNumber: r.mlsNumber,
+        address: r.address,
+        startsAt: r.startsAt,
+        durationMin: r.durationMin,
+        status: r.status,
+        agentName: r.agentName,
+        agentBrokerage: r.agentBrokerage,
+        agentPhone: r.agentPhone,
+        agentEmail: r.agentEmail,
+        note: null,
+      }));
   }
 
   private async searchAndOpen(page: Page, query: string): Promise<boolean> {
@@ -232,8 +469,7 @@ export class UiBrokerBayClient implements BrokerBayClient {
   }
 
   async findListing(query: string): Promise<BrokerBayListing[]> {
-    return this.session.lock.run(async () => {
-      const page = await this.session.page();
+    return this.withSession(async (page) => {
       if (!(await this.searchAndOpen(page, query))) return [];
       const text = async (selector: string) => {
         const loc = await this.visible(page, selector, 2_000);
@@ -249,6 +485,7 @@ export class UiBrokerBayClient implements BrokerBayClient {
           ...blankListing(page.url(), address),
           mlsNumber: body.match(/\b([A-Z]\d{7,8})\b/)?.[1] ?? null,
           status: body.match(/\b(Active|Sold|Suspended|Terminated|Expired|Leased)\b/)?.[1] ?? null,
+          listPrice: Number(body.match(/\$\s?([\d,]{4,})/)?.[1]?.replace(/,/g, "") ?? "") || null,
           listingAgent: agent || null,
           listingAgentPhone: agent.match(/(\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})/)?.[1] ?? null,
           showingInstructions: instructions || null,
@@ -268,12 +505,9 @@ export class UiBrokerBayClient implements BrokerBayClient {
     await book.click();
     await page.waitForLoadState("networkidle").catch(() => {});
     await this.guard(page);
-    // Appointment type: Buyer/Broker (BrokerBay's default, set explicitly when the control exists).
     const type = await this.visible(page, this.sel.bbAppointmentType, 1_500);
     if (type) {
-      await type
-        .selectOption({ label: "Buyer/Broker" })
-        .catch(() => type.selectOption({ index: 0 }).catch(() => {}));
+      await type.selectOption({ label: "Buyer/Broker" }).catch(() => type.selectOption({ index: 0 }).catch(() => {}));
     }
   }
 
@@ -326,8 +560,7 @@ export class UiBrokerBayClient implements BrokerBayClient {
   }
 
   async getAvailability(listingRef: string, date: string): Promise<DayAvailability> {
-    return this.session.lock.run(async () => {
-      const page = await this.session.page();
+    return this.withSession(async (page) => {
       const tz = config().TZ;
       const [y, m, d] = date.split("-").map(Number);
       await this.openBooking(page, listingRef);
@@ -350,8 +583,7 @@ export class UiBrokerBayClient implements BrokerBayClient {
   }
 
   async requestShowing(input: ShowingRequestInput): Promise<ShowingRequestOutcome> {
-    return this.session.lock.run(async () => {
-      const page = await this.session.page();
+    return this.withSession(async (page) => {
       await this.openBooking(page, input.listingRef);
       await this.pickDate(page, input.startsAt);
       const { minutes } = wallDateParts(input.startsAt, config().TZ);
@@ -359,7 +591,6 @@ export class UiBrokerBayClient implements BrokerBayClient {
       if (!slot) return notOk("That start time is not offered on BrokerBay for this listing.");
       if (!slot.available) return notOk("That time slot is already taken or blocked on BrokerBay.");
       await slot.loc.click();
-
       const duration = await this.visible(page, this.sel.bbDurationSelect, 1_500);
       if (duration) {
         await duration
@@ -401,8 +632,7 @@ export class UiBrokerBayClient implements BrokerBayClient {
     if (!/^https?:\/\//.test(brokerbayRef)) {
       return { ok: false, message: `Only the reference "${brokerbayRef}" is known, not a link — please cancel it in BrokerBay.` };
     }
-    return this.session.lock.run(async () => {
-      const page = await this.session.page();
+    return this.withSession(async (page) => {
       await page.goto(brokerbayRef, { waitUntil: "domcontentloaded" });
       await this.guard(page);
       const cancel = await this.visible(page, this.sel.bbCancelButton, 5_000);
@@ -419,8 +649,17 @@ export class UiBrokerBayClient implements BrokerBayClient {
     });
   }
 
-  async listMyShowings(_from: Date, _to: Date): Promise<MyShowing[]> {
-    // Reading the Showings tab reliably needs the real page structure; wait for discovery.
-    throw new BrokerBayNotDiscovered("listMyShowings");
+  // Listing-side writes and settings need the real screens mapped first (discovery recording).
+  async listMyListings(): Promise<MyListing[]> {
+    throw new BrokerBayNotDiscovered("listMyListings");
+  }
+  async getListingSettings(_ref: string): Promise<ListingSettings> {
+    throw new BrokerBayNotDiscovered("getListingSettings");
+  }
+  async updateListingSettings(_ref: string, _patch: ListingSettingsPatch): Promise<{ ok: boolean; message: string }> {
+    throw new BrokerBayNotDiscovered("updateListingSettings");
+  }
+  async respondToShowing(_ref: string, _r: ShowingResponse): Promise<{ ok: boolean; message: string }> {
+    throw new BrokerBayNotDiscovered("respondToShowing");
   }
 }

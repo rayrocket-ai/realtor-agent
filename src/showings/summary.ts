@@ -5,6 +5,7 @@
  * SentriLock one-day codes can't come through BrokerBay.
  */
 import type { BrokerbayListingRow, ShowingRequest, ShowingTour } from "../db/schema.js";
+import { googleMapsDirectionsUrl } from "./day-route.js";
 
 export const STATUS_LABEL: Record<string, { icon: string; text: string }> = {
   planned: { icon: "🕓", text: "planned (not sent yet)" },
@@ -97,5 +98,8 @@ function render(input: SummaryInput, html: boolean): string {
     .filter(Boolean)
     .join(" · ");
   const body = rows.flatMap((r, i) => [...stopLines(r, i, r.listingRef ? input.listings.get(r.listingRef) : undefined, input, html), ""]);
-  return [header, e(sub), "", ...body].join("\n").trim();
+  const live = rows.filter((r) => r.status !== "cancelled" && r.status !== "failed" && r.status !== "declined");
+  const url = googleMapsDirectionsUrl(input.tour.origin, live.map((r) => r.propertyAddress));
+  const route = url ? [html ? `🗺 <a href="${e(url)}">Route in Google Maps</a>` : `🗺 Route: ${url}`] : [];
+  return [header, e(sub), "", ...body, ...route].join("\n").trim();
 }

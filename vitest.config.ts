@@ -13,6 +13,7 @@ export default defineConfig({
       REALTOR_NAME: "Ray",
       TZ: "America/Toronto",
       ALLOWED_TELEGRAM_USER_IDS: "111",
+      SHOWING_BOT_TOKEN: "test:token", // tests register fake channels; the real Telegram API is never called
     },
   },
 });

@@ -16,7 +16,7 @@ import { requireDashboardSession } from "./dashboard-auth.js";
 import { activeBuyerProfiles } from "../../buyers/profile.js";
 import { recentMatchesByLead } from "../../listings/matcher.js";
 import { enqueue } from "../../jobs/queue.js";
-import { listingsByRefs, openActions, operatorTranscript, recentActions, recentTours, showingRequestsByTour } from "../../showing-agent/store.js";
+import { getAppState, listingsByRefs, openActions, operatorTranscript, recentActions, recentTours, showingRequestsByTour } from "../../showing-agent/store.js";
 import { renderTourSummaryText } from "../../showings/summary.js";
 import { hasSavedLogin } from "../../channels/brokerbay/session.js";
 import { kickWorker } from "../../jobs/worker.js";
@@ -873,11 +873,22 @@ export async function dashboardRoutes(app: FastifyInstance): Promise<void> {
             <td class="muted">${esc((a.result ?? a.error ?? "").slice(0, 200))}</td></tr>`,
         )
         .join("")}</table>`;
+    const health = await getAppState<{ ok: boolean; at: string; reason: string | null; lastLogin: { at?: string; ok?: boolean } | null }>("brokerbay_health");
     const status = [
       c.brokerbayLive ? "BrokerBay: <strong>live</strong>" : "BrokerBay: <strong>mock</strong> (nothing is sent)",
-      c.brokerbayLive ? (hasSavedLogin() ? "login saved" : "<strong>no login saved — run npm run brokerbay:login</strong>") : null,
+      c.brokerbayLive
+        ? health
+          ? health.ok
+            ? `✅ signed in (checked ${fmt(new Date(health.at))}${health.lastLogin?.at ? `; last automatic sign-in ${fmt(new Date(health.lastLogin.at))}` : ""})`
+            : `<strong>🔐 sign-in failing: ${esc(health.reason ?? "unknown")}</strong>`
+          : hasSavedLogin()
+            ? "sign-in not checked yet"
+            : "<strong>no sign-in set up: add BROKERBAY_EMAIL / BROKERBAY_PASSWORD</strong>"
+        : null,
+      `automatic sign-in: ${c.brokerbayAutoLogin ? "on" : "off"}`,
       `booking: <strong>${esc(c.SHOWING_AGENT_BOOKING)}</strong>`,
-      c.showingBotEnabled ? `Telegram bot: ${esc(c.SHOWING_BOT_TRANSPORT)}, allowed ids ${esc(c.allowedTelegramUserIds.join(", ") || "none — send /whoami")}` : "Telegram bot: off (set SHOWING_BOT_TOKEN)",
+      `WhatsApp: ${c.allowedWhatsappNumbers.length ? `${c.allowedWhatsappNumbers.length} number(s) allowed${c.boosendEnabled ? "" : " (Boosend not configured)"}` : "off (set ALLOWED_WHATSAPP_NUMBERS)"}`,
+      c.showingBotEnabled ? `Telegram: ${esc(c.SHOWING_BOT_TRANSPORT)}, ids ${esc(c.allowedTelegramUserIds.join(", ") || "none — send /whoami")}` : "Telegram: off",
     ].filter(Boolean).join(" · ");
     const body = `${working ? '<meta http-equiv="refresh" content="4"><p class="outcome">Working on it… this page refreshes every few seconds.</p>' : ""}
       <p class="muted">${status}</p>

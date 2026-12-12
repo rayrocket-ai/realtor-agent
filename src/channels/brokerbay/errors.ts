@@ -2,7 +2,7 @@
 
 /** The saved login no longer works (BrokerBay sent us to a sign-in page or answered 401/403). */
 export class BrokerBaySessionExpired extends Error {
-  constructor(message = "BrokerBay sign-in expired. Run `npm run brokerbay:login` on the Mac and sign in again.") {
+  constructor(message = "BrokerBay sign-in expired and automatic sign-in couldn't fix it.") {
     super(message);
     this.name = "BrokerBaySessionExpired";
   }

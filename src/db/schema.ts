@@ -137,6 +137,10 @@ export const listings = pgTable("listings", {
   propertyAddress: text("property_address").notNull(),
   mlsNumber: text("mls_number"),
   status: text("status").notNull().default("active"), // active|sold|leased|suspended
+  brokerbayRef: text("brokerbay_ref"),
+  // Last known BrokerBay showing settings (approval mode, availability, instructions, seller contacts…).
+  showingSettings: jsonb("showing_settings").$type<Record<string, unknown>>(),
+  settingsFetchedAt: timestamp("settings_fetched_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -150,6 +154,11 @@ export const listingShowings = pgTable("listing_showings", {
   agentEmail: text("agent_email"),
   agentPhone: text("agent_phone"),
   agentLeadId: uuid("agent_lead_id").references(() => leads.id, { onDelete: "set null" }),
+  agentBrokerage: text("agent_brokerage"),
+  brokerbayRef: text("brokerbay_ref"),
+  durationMin: integer("duration_min"),
+  note: text("note"),
+  notifiedAt: timestamp("notified_at", { withTimezone: true }), // when Ray was told about this request
   startsAt: timestamp("starts_at", { withTimezone: true }),
   status: text("status").notNull().default("confirmed"), // requested|confirmed|declined|cancelled|completed
   buyerInterest: text("buyer_interest"), // hot|warm|fifty_fifty|cold|no_response
@@ -159,7 +168,10 @@ export const listingShowings = pgTable("listing_showings", {
   followupStatus: text("followup_status").notNull().default("active"), // active|closed
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-});
+}, (t) => [
+  uniqueIndex("listing_showings_brokerbay_ref_unique").on(t.brokerbayRef).where(sql`brokerbay_ref IS NOT NULL`),
+  index("listing_showings_starts_idx").on(t.startsAt),
+]);
 
 export const offers = pgTable("offers", {
   id: uuid("id").primaryKey().defaultRandom(),

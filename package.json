@@ -18,6 +18,7 @@
     "showing-agent": "tsx src/cli/showing-agent.ts",
     "showing-bot": "tsx src/showing-bot.ts",
     "brokerbay:login": "tsx src/cli/brokerbay-login.ts",
+    "brokerbay:check": "tsx src/cli/brokerbay-check.ts",
     "brokerbay:record": "tsx src/cli/brokerbay-record.ts",
     "brokerbay:analyze": "tsx src/cli/brokerbay-analyze.ts"
   },

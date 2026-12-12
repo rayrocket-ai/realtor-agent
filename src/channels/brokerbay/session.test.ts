@@ -4,8 +4,9 @@ import { browserLaunchOptions, isLoginUrl } from "./session.js";
 describe("isLoginUrl", () => {
   it("spots SSO and sign-in pages", () => {
     expect(isLoginUrl("https://login.honeywell.com/oauth2/authorize?x=1")).toBe(true);
-    expect(isLoginUrl("https://auth.brokerbay.com/login")).toBe(true);
-    expect(isLoginUrl("https://app.brokerbay.com/showings")).toBe(false);
+    expect(isLoginUrl("https://auth.brokerbay.com/")).toBe(true);
+    expect(isLoginUrl("https://edge.brokerbay.com/api/lessons")).toBe(false);
+    expect(isLoginUrl("https://edge.brokerbay.com/#/my_business/showings/buyer")).toBe(false);
     expect(isLoginUrl("not a url")).toBe(false);
   });
 });

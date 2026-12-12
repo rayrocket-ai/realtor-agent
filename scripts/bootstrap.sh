@@ -59,6 +59,24 @@ fi
 [ -z "$(current BOOSEND_WEBHOOK_SECRET)" ] && set_env BOOSEND_WEBHOOK_SECRET "$(gen)"
 [ -z "$(current TELEGRAM_WEBHOOK_SECRET)" ] && set_env TELEGRAM_WEBHOOK_SECRET "$(gen)"
 
+say "BrokerBay showings agent"
+ensure_key() { grep -q "^$1=" .env || echo "$1=" >> .env; }
+for k in BROKERBAY_MODE BROKERBAY_EMAIL BROKERBAY_PASSWORD BROKERBAY_LOGIN_CODE_SECRET ALLOWED_WHATSAPP_NUMBERS; do ensure_key "$k"; done
+if [ -z "$(current BROKERBAY_EMAIL)" ]; then
+  sed -i "s|^BROKERBAY_EMAIL=.*|BROKERBAY_EMAIL=$(ask "BrokerBay sign-in email (the Honeywell login)")|" .env
+fi
+if [ -z "$(current BROKERBAY_PASSWORD)" ]; then
+  read -r -s -p "BrokerBay / Honeywell password (not shown): " BBPW; echo
+  # Store without echoing; escape | and & for sed.
+  ESC=$(printf '%s' "$BBPW" | sed -e 's/[|&\\]/\\&/g')
+  sed -i "s|^BROKERBAY_PASSWORD=.*|BROKERBAY_PASSWORD=${ESC}|" .env
+  unset BBPW ESC
+fi
+[ -z "$(current ALLOWED_WHATSAPP_NUMBERS)" ] && sed -i "s|^ALLOWED_WHATSAPP_NUMBERS=.*|ALLOWED_WHATSAPP_NUMBERS=$(ask "Your own WhatsApp number (e.g. +14165550000)")|" .env
+[ -z "$(current BROKERBAY_LOGIN_CODE_SECRET)" ] && set_env BROKERBAY_LOGIN_CODE_SECRET "$(gen)"
+sed -i "s|^BROKERBAY_MODE=.*|BROKERBAY_MODE=live|" .env
+chmod 600 .env
+
 if [ -z "$(current GOOGLE_REFRESH_TOKEN)" ]; then
   say "Google authorization (one-time)"
   docker compose build app
@@ -80,6 +98,11 @@ for i in $(seq 1 30); do
   sleep 2
 done
 
+say "Checking the BrokerBay sign-in (signs in automatically, then reads your buyer showings)"
+docker compose stop app >/dev/null 2>&1 || true
+docker compose run --rm app node dist/cli/brokerbay-check.js || echo "BrokerBay check failed: see the message above and data/brokerbay/debug/ screenshots (docker compose exec app ls data/brokerbay/debug)."
+docker compose start app >/dev/null 2>&1 || docker compose up -d
+
 say "Installing nightly database backup (03:30, keeps 14)"
 CRON_LINE="30 3 * * * ${APP_DIR}/scripts/backup.sh >> /var/log/realtor-agent-backup.log 2>&1"
 ( crontab -l 2>/dev/null | grep -v backup.sh ; echo "$CRON_LINE" ) | crontab -
@@ -90,6 +113,11 @@ cat <<EOF
   Dashboard:        https://${DOMAIN}/admin
   Login:            $(current ADMIN_USER) / $(current ADMIN_PASSWORD)
   Health check:     https://${DOMAIN}/healthz
+
+  WhatsApp:         message your business WhatsApp number from your own phone
+                    (the number in ALLOWED_WHATSAPP_NUMBERS) — e.g. "what's my day?"
+  Showing agent:    https://${DOMAIN}/admin/showing-agent
+  Sign-in check:    docker compose stop app && docker compose run --rm app node dist/cli/brokerbay-check.js && docker compose start app
 
   Boosend webhook:  https://${DOMAIN}/webhooks/boosend
                     (set this URL + secret "$(current BOOSEND_WEBHOOK_SECRET)" in Boosend's webhook settings)

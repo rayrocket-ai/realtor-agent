@@ -1,7 +1,7 @@
 /** In-memory stand-in for store.ts used by the showing-bot unit tests. */
 import crypto from "node:crypto";
 import type Anthropic from "@anthropic-ai/sdk";
-import type { BrokerbayListingRow, PendingAction, ShowingRequest, ShowingTour } from "../db/schema.js";
+import type { BrokerbayListingRow, Listing, ListingShowing, PendingAction, ShowingRequest, ShowingTour } from "../db/schema.js";
 
 export const state = {
   requests: [] as ShowingRequest[],
@@ -11,7 +11,11 @@ export const state = {
   appState: new Map<string, unknown>(),
   messages: [] as Array<{ chatKey: string; role: "user" | "assistant"; content: unknown; text: string | null; createdAt: Date }>,
   runs: [] as Array<Record<string, unknown>>,
+  myListings: [] as Listing[],
+  listingShowings: [] as ListingShowing[],
   reset() {
+    this.myListings = [];
+    this.listingShowings = [];
     this.requests = [];
     this.tours = [];
     this.listings = new Map();
@@ -186,4 +190,63 @@ export async function getAppState<T>(key: string): Promise<T | null> {
 }
 export async function setAppState(key: string, value: unknown) {
   state.appState.set(key, value);
+}
+
+// Ray's listings
+export async function activeListings() {
+  return state.myListings.filter((l) => l.status === "active");
+}
+export async function getListingById(id: string) {
+  return state.myListings.find((l) => l.id === id) ?? null;
+}
+export async function createListing(values: Partial<Listing> & { propertyAddress: string }): Promise<Listing> {
+  const l = { id: crypto.randomUUID(), mlsNumber: null, status: "active", brokerbayRef: null, showingSettings: null, settingsFetchedAt: null, createdAt: now(), ...values } as Listing;
+  state.myListings.push(l);
+  return l;
+}
+export async function updateListing(id: string, patch: Partial<Listing>) {
+  const l = state.myListings.find((x) => x.id === id);
+  if (l) Object.assign(l, patch);
+}
+export async function listingShowingsBetween(from: Date, to: Date) {
+  return state.listingShowings.filter((r) => r.startsAt && r.startsAt >= from && r.startsAt <= to).sort((a, b) => a.startsAt!.getTime() - b.startsAt!.getTime());
+}
+export async function getListingShowing(id: string) {
+  return state.listingShowings.find((r) => r.id === id) ?? null;
+}
+export async function listingShowingByRef(ref: string) {
+  return state.listingShowings.find((r) => r.brokerbayRef === ref) ?? null;
+}
+export async function listingShowingsForListing(listingId: string, from: Date, to: Date) {
+  return state.listingShowings.filter((r) => r.listingId === listingId && r.startsAt && r.startsAt >= from && r.startsAt <= to);
+}
+export async function insertListingShowing(values: Partial<ListingShowing> & { listingId: string }): Promise<ListingShowing> {
+  const r = {
+    id: crypto.randomUUID(),
+    agentName: null,
+    agentEmail: null,
+    agentPhone: null,
+    agentLeadId: null,
+    agentBrokerage: null,
+    brokerbayRef: null,
+    durationMin: null,
+    note: null,
+    notifiedAt: null,
+    startsAt: null,
+    status: "requested",
+    buyerInterest: null,
+    feedbackNotes: null,
+    cadenceStage: 0,
+    nextFollowupAt: null,
+    followupStatus: "active",
+    createdAt: now(),
+    updatedAt: now(),
+    ...values,
+  } as ListingShowing;
+  state.listingShowings.push(r);
+  return r;
+}
+export async function updateListingShowing(id: string, patch: Partial<ListingShowing>) {
+  const r = state.listingShowings.find((x) => x.id === id);
+  if (r) Object.assign(r, patch, { updatedAt: now() });
 }

@@ -6,6 +6,8 @@ import { normalizeTelegramUpdate } from "../../channels/telegram/inbound.js";
 import { ingestInbound, resolveLead } from "../../channels/ingest.js";
 import { normalizeShowingBotUpdate } from "../../operator/telegram.js";
 import { handleOperatorInbound } from "../../operator/inbound.js";
+import { isAllowedWhatsappNumber, rememberWhatsappConversation } from "../../operator/whatsapp.js";
+import { rememberWhatsappChat } from "../../operator/channel.js";
 import { db, schema } from "../../db/client.js";
 import { enqueue } from "../../jobs/queue.js";
 import { eq } from "drizzle-orm";
@@ -64,6 +66,22 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
       return reply.send({ ok: true, ignored: true });
     }
 
+    // Ray's own WhatsApp number talks to the BrokerBay showings agent, not the lead assistant.
+    if (normalized.channel === "whatsapp" && !normalized.fromSelf && isAllowedWhatsappNumber(normalized.phone)) {
+      const chatKey = `whatsapp:${normalized.contactId}`;
+      await rememberWhatsappChat(chatKey);
+      await rememberWhatsappConversation(normalized.contactId, normalized.conversationId);
+      await handleOperatorInbound({
+        chatKey,
+        userId: `wa:${normalized.phone!.replace(/\D/g, "")}`,
+        name: normalized.name,
+        kind: "text",
+        text: normalized.text,
+        messageRef: normalized.messageId ?? undefined,
+      });
+      return reply.send({ ok: true, operator: true });
+    }
+
     const result = await ingestInbound({
       channel: normalized.channel,
       externalId: normalized.contactId,
@@ -104,6 +122,19 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
     });
 
     return reply.send({ ok: true, leadId: result.leadId, stored: result.stored });
+  });
+
+  // A BrokerBay one-time sign-in code, e.g. forwarded from an iPhone Shortcut when a text arrives.
+  // Body: {"code":"123456"} or {"text":"Your code is 123456"}; header x-login-code-secret.
+  app.post("/webhooks/login-code", async (req, reply) => {
+    const c = config();
+    if (!c.BROKERBAY_LOGIN_CODE_SECRET) return reply.status(404).send({ error: "not enabled" });
+    const provided = String(req.headers["x-login-code-secret"] ?? "");
+    if (!safeEq(provided, c.BROKERBAY_LOGIN_CODE_SECRET)) return reply.status(401).send({ error: "invalid secret" });
+    const body = (req.body ?? {}) as { code?: unknown; text?: unknown };
+    const { submitLoginCode } = await import("../../showing-agent/login-code.js");
+    const code = await submitLoginCode(String(body.code ?? body.text ?? ""));
+    return reply.send({ ok: Boolean(code) });
   });
 
   // @showing_ray_bot in server mode (SHOWING_BOT_TRANSPORT=webhook). On a laptop it long-polls instead.

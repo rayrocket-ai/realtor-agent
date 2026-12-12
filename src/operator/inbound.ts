@@ -8,10 +8,32 @@ import { enqueue } from "../jobs/queue.js";
 import { kickWorker } from "../jobs/worker.js";
 import { ackOperatorAction, operatorTyping, sendToOperator, type OperatorInbound } from "./channel.js";
 import { openActions, upcomingShowingRequests } from "../showing-agent/store.js";
+import { isAwaitingLoginCode, submitLoginCode } from "../showing-agent/login-code.js";
+import { isAllowedWhatsappNumber } from "./whatsapp.js";
 import { statusLabel } from "../showings/summary.js";
 
+/** Telegram user ids, or "wa:<digits>" for WhatsApp numbers. */
 export function isAllowed(userId: string): boolean {
+  if (userId.startsWith("wa:")) return isAllowedWhatsappNumber(userId.slice(3));
   return config().allowedTelegramUserIds.includes(userId);
+}
+
+const YES = /^(yes|y|yep|yeah|yup|ok|okay|sure|book( it| them)?|confirm(ed)?|go( ahead)?|do it|approve(d)?|send it|👍|✅)[.! ]*$/i;
+const NO = /^(no|n|nope|cancel|stop|don'?t|not now|later|skip|❌|👎)[.! ]*$/i;
+const DENY = /^(deny|decline|reject)[.! ]*$/i;
+
+/** A one-word answer to the single open proposal in this chat, decided without the model. */
+export async function quickDecision(chatKey: string, text: string): Promise<{ actionId: string; decision: "confirm" | "cancel" | "alt" } | null> {
+  const t = text.trim();
+  const isYes = YES.test(t);
+  const isNo = NO.test(t);
+  const isDeny = DENY.test(t);
+  if (!isYes && !isNo && !isDeny) return null;
+  const open = (await openActions(chatKey)).filter((a) => a.status === "proposed" && a.expiresAt.getTime() > Date.now());
+  if (open.length !== 1) return null; // ambiguous: let the agent ask which one
+  const a = open[0]!;
+  if (isDeny) return a.kind === "respond_showing" ? { actionId: a.id, decision: "alt" } : null;
+  return { actionId: a.id, decision: isYes ? "confirm" : "cancel" };
 }
 
 function fmt(d: Date): string {
@@ -33,7 +55,7 @@ export async function handleOperatorInbound(m: OperatorInbound): Promise<"ignore
   }
 
   if (m.kind === "action" && m.actionId && m.decision) {
-    await ackOperatorAction(m.chatKey, m.callbackId, m.decision === "confirm" ? "On it…" : "Cancelling…");
+    await ackOperatorAction(m.chatKey, m.callbackId, m.decision === "confirm" ? "On it…" : m.decision === "alt" ? "Denying…" : "Cancelling…");
     await enqueue({
       type: "operator-action",
       payload: { actionId: m.actionId, decision: m.decision, by: m.userId, via: "telegram_button" },
@@ -66,6 +88,26 @@ export async function handleOperatorInbound(m: OperatorInbound): Promise<"ignore
   }
 
   if (!text) return "ignored";
+
+  // BrokerBay asked for a sign-in code and Ray replied with it.
+  if (/^\D{0,10}\d{4,8}\D{0,10}$/.test(text) && (await isAwaitingLoginCode())) {
+    await submitLoginCode(text);
+    await sendToOperator(m.chatKey, "Got it, signing in to BrokerBay…");
+    return "command";
+  }
+
+  // "yes" / "no" / "approve" / "deny" to the one open proposal: run it directly.
+  const quick = await quickDecision(m.chatKey, text);
+  if (quick) {
+    await enqueue({
+      type: "operator-action",
+      payload: { actionId: quick.actionId, decision: quick.decision, by: m.userId, via: "chat_reply" },
+      dedupeKey: `operator-action:${quick.actionId}`,
+    });
+    kickWorker();
+    return "action";
+  }
+
   await operatorTyping(m.chatKey);
   await enqueue({
     type: "showing-agent-turn",

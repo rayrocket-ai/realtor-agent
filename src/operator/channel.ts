@@ -26,12 +26,15 @@ export interface OperatorInbound {
   kind: "text" | "action";
   text?: string;
   actionId?: string;
-  decision?: "confirm" | "cancel";
+  /** alt = the card's third button (e.g. Deny on a showing request). */
+  decision?: "confirm" | "cancel" | "alt";
   callbackId?: string;
   messageRef?: string;
 }
 
 export interface OperatorChannel {
+  /** Tap buttons supported (Telegram). Otherwise cards end with "reply YES / NO". */
+  supportsButtons?: boolean;
   /** Send to an address on this channel (e.g. a Telegram chat id). Returns the message ref. */
   send(address: string, msg: OperatorMessage): Promise<{ ref: string | null }>;
   /** Remove the buttons from an earlier message (after a decision). */
@@ -61,6 +64,11 @@ async function resolve(chatKey: string): Promise<{ channel: OperatorChannel; add
     channel = telegramShowingBot();
     channels.set(prefix, channel);
   }
+  if (!channel && prefix === "whatsapp") {
+    const { whatsappOperatorChannel } = await import("./whatsapp.js");
+    channel = whatsappOperatorChannel();
+    channels.set(prefix, channel);
+  }
   return channel ? { channel, address } : null;
 }
 
@@ -88,29 +96,67 @@ export async function ackOperatorAction(chatKey: string, callbackId: string | un
   await target?.channel.ackAction?.(callbackId, text).catch(() => {});
 }
 
-/** Chat keys for everyone allowed to use the showing bot (Telegram private chat id = user id). */
-export function operatorChatKeys(): string[] {
-  return config().allowedTelegramUserIds.map((id) => `telegram:${id}`);
+export async function channelSupportsButtons(chatKey: string): Promise<boolean> {
+  const target = await resolve(chatKey);
+  return Boolean(target?.channel.supportsButtons);
 }
 
-/** Push a message to every allowed operator (status changes, session alerts). */
+const WA_CHATS_KEY = "whatsapp_operator_chats";
+
+/** Remember Ray's WhatsApp chat (we only learn its Boosend contact id when he first writes). */
+export async function rememberWhatsappChat(chatKey: string): Promise<void> {
+  const { getAppState, setAppState } = await import("../showing-agent/store.js");
+  const known = (await getAppState<string[]>(WA_CHATS_KEY)) ?? [];
+  if (!known.includes(chatKey)) await setAppState(WA_CHATS_KEY, [...known, chatKey]);
+}
+
+/**
+ * Ray's chats in order of preference: the primary channel (OPERATOR_PRIMARY_CHANNEL)
+ * first, then the other. Telegram private chat id = user id.
+ */
+export async function operatorChatKeys(): Promise<string[]> {
+  const c = config();
+  const { getAppState } = await import("../showing-agent/store.js");
+  const whatsapp = ((await getAppState<string[]>(WA_CHATS_KEY).catch(() => null)) ?? []).filter((k) => k.startsWith("whatsapp:"));
+  const telegram = c.showingBotEnabled ? c.allowedTelegramUserIds.map((id) => `telegram:${id}`) : [];
+  return c.OPERATOR_PRIMARY_CHANNEL === "telegram" ? [...telegram, ...whatsapp] : [...whatsapp, ...telegram];
+}
+
+export async function primaryOperatorChatKey(): Promise<string | null> {
+  return (await operatorChatKeys())[0] ?? null;
+}
+
+/**
+ * Tell Ray something (status changes, alerts, digests): his primary chat first;
+ * if that fails (e.g. WhatsApp's 24-hour window), the next chat, then email.
+ */
 export async function notifyOperators(msg: OperatorMessage | string): Promise<void> {
-  for (const key of operatorChatKeys()) {
-    await sendToOperator(key, msg).catch((err) => console.error("[operator] notify failed:", (err as Error).message));
+  const m = typeof msg === "string" ? { text: msg } : msg;
+  for (const key of await operatorChatKeys()) {
+    try {
+      await sendToOperator(key, m);
+      return;
+    } catch (err) {
+      console.error(`[operator] notify via ${key.split(":")[0]} failed:`, (err as Error).message);
+    }
   }
+  const { enqueue } = await import("../jobs/queue.js");
+  await enqueue({ type: "notify-realtor", payload: { subject: `Showing bot: ${m.text.split("\n")[0]!.slice(0, 80)}`, body: m.text } }).catch(() => {});
 }
 
-export function actionButtons(actionId: string, confirmLabel: string): OperatorButton[][] {
-  return [
-    [
-      { label: confirmLabel, data: `a:${actionId}:c` },
-      { label: "✖ Cancel", data: `a:${actionId}:x` },
-    ],
-  ];
+export function actionButtons(
+  actionId: string,
+  confirmLabel: string,
+  opts: { cancelLabel?: string; altLabel?: string } = {},
+): OperatorButton[][] {
+  const row: OperatorButton[] = [{ label: confirmLabel, data: `a:${actionId}:c` }];
+  if (opts.altLabel) row.push({ label: opts.altLabel, data: `a:${actionId}:d` });
+  row.push({ label: opts.cancelLabel ?? "✖ Cancel", data: `a:${actionId}:x` });
+  return [row];
 }
 
-export function parseActionData(data: string): { actionId: string; decision: "confirm" | "cancel" } | null {
-  const m = data.match(/^a:([0-9a-f-]{36}):([cx])$/i);
+export function parseActionData(data: string): { actionId: string; decision: "confirm" | "cancel" | "alt" } | null {
+  const m = data.match(/^a:([0-9a-f-]{36}):([cxd])$/i);
   if (!m) return null;
-  return { actionId: m[1]!.toLowerCase(), decision: m[2] === "c" ? "confirm" : "cancel" };
+  return { actionId: m[1]!.toLowerCase(), decision: m[2] === "c" ? "confirm" : m[2] === "d" ? "alt" : "cancel" };
 }

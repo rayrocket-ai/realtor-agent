@@ -4,13 +4,14 @@ import { getAppState, setAppState } from "./store.js";
 const KEY = "brokerbay_session_alert_at";
 const QUIET_MS = 6 * 60 * 60 * 1000;
 
-/** Tell Ray once (per 6h) that the BrokerBay login needs renewing. */
-export async function alertSessionExpired(): Promise<void> {
+/** Tell Ray once (per 6h) that BrokerBay needs him: only when automatic sign-in couldn't fix it. */
+export async function alertSessionExpired(reason?: string): Promise<void> {
   const last = await getAppState<string>(KEY);
   if (last && Date.now() - Date.parse(last) < QUIET_MS) return;
   await setAppState(KEY, new Date().toISOString());
+  const why = reason ? `\n\nWhat happened: ${reason}` : "";
   await notifyOperators(
-    "🔐 BrokerBay sign-in expired. On your Mac run:\n\nnpm run brokerbay:login\n\nthen reply \"retry\" and I'll pick up where I stopped. Nothing waiting for your confirmation was sent.",
+    `🔐 I couldn't sign back in to BrokerBay automatically.${why}\n\nIf your BrokerBay/Honeywell password changed, update BROKERBAY_PASSWORD on the server and restart. Otherwise reply "retry" in a few minutes. Nothing waiting for your confirmation was sent.`,
   );
 }
 

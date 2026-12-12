@@ -11,8 +11,16 @@ import { config } from "../../config.js";
 import { localWallTimeToUtc } from "./parse.js";
 import type { TimeWindow } from "../../showings/scheduler.js";
 import { BrokerBayNotVerified, BrokerBaySessionExpired } from "./errors.js";
+import { digestJson } from "./extract.js";
 import {
   blankListing,
+  type BrokerBaySection,
+  type IncomingShowing,
+  type ListingSettings,
+  type ListingSettingsPatch,
+  type MyListing,
+  type SectionRead,
+  type ShowingResponse,
   type BrokerBayClient,
   type BrokerBayListing,
   type DayAvailability,
@@ -49,9 +57,114 @@ export class MockBrokerBayClient implements BrokerBayClient {
   /** Simulate BrokerBay having no native tours (forces stop-by-stop booking). */
   toursSupported = true;
 
+  /** Ray's own listings (mock). */
+  readonly myListings: MyListing[] = [
+    { ref: "mock:my-33-valleyford", address: "33 Valleyford Avenue, Richmond Hill", mlsNumber: "N12543101", status: "Active", listPrice: 1_649_000 },
+    { ref: "mock:my-258-sunview-1718", address: "258 Sunview Street #1718, Waterloo", mlsNumber: "X12543102", status: "Active", listPrice: 374_000 },
+  ];
+  readonly settings = new Map<string, ListingSettings>();
+  readonly incoming: IncomingShowing[] = [];
+
+  constructor() {
+    for (const l of this.myListings) {
+      this.settings.set(l.ref, {
+        listingRef: l.ref,
+        approvalMode: "approval_required",
+        maxDurationMin: 30,
+        allowOverlap: false,
+        minNoticeMinutes: 120,
+        availability: [{ days: [0, 1, 2, 3, 4, 5, 6], start: "09:00", end: "20:00" }],
+        blocks: [],
+        showingInstructions: "Please remove shoes. Turn off lights when leaving.",
+        accessInstructions: "Supra lockbox on the front door railing.",
+        sellerContacts: [{ name: "Seller (mock)", phone: "416-555-0110", email: null, notifyBy: ["sms"], canApprove: false }],
+        feedbackEnabled: true,
+      });
+    }
+  }
+
+  /** Test helper: another agent books one of Ray's listings. */
+  addIncoming(s: Partial<IncomingShowing> & { startsAt: Date }): IncomingShowing {
+    const l = this.myListings[0]!;
+    const row: IncomingShowing = {
+      brokerbayRef: `MOCK-IN-${++this.counter}`,
+      listingRef: l.ref,
+      mlsNumber: l.mlsNumber,
+      address: l.address,
+      durationMin: 30,
+      status: "requested",
+      agentName: "Kirby Chan",
+      agentBrokerage: "Homelife Realty",
+      agentPhone: "416-555-0199",
+      agentEmail: "kirby@example.com",
+      note: null,
+      ...s,
+    };
+    this.incoming.push(row);
+    return row;
+  }
+
+  /** Simulate live mode before discovery: listing-side writes unavailable. */
+  listingWritesEnabled = true;
+
+  capabilities(): { listingWrites: boolean } {
+    return { listingWrites: this.listingWritesEnabled };
+  }
+
+  async readSection(section: BrokerBaySection): Promise<SectionRead> {
+    this.guard();
+    const data: Record<string, unknown> = {
+      showings_buyer: { appointments: this.bookings.map((b) => ({ id: b.ref, listing: b.listingRef, start: b.startsAt, status: b.status })) },
+      showings_seller: { appointments: this.incoming },
+      lockboxes: { lockboxes: [{ serial: "SUPRA-MOCK-1", listing: this.myListings[0]!.address, status: "assigned" }] },
+      brokerage: { listings: this.myListings },
+      notifications: { unread: this.incoming.filter((i) => i.status === "requested").length },
+    };
+    const json = data[section] ?? { note: `mock ${section}` };
+    return { section, url: `mock://${section}`, digest: digestJson(json), payloadCount: 1 };
+  }
+
+  async listIncomingShowings(from: Date, to: Date): Promise<IncomingShowing[]> {
+    this.guard();
+    return this.incoming.filter((i) => i.startsAt >= from && i.startsAt <= to);
+  }
+
+  async listMyListings(): Promise<MyListing[]> {
+    this.guard();
+    return this.myListings;
+  }
+
+  async getListingSettings(listingRef: string): Promise<ListingSettings> {
+    this.guard();
+    const s = this.settings.get(listingRef);
+    if (!s) throw new Error(`Not one of your listings: ${listingRef}`);
+    return structuredClone(s);
+  }
+
+  async updateListingSettings(listingRef: string, patch: ListingSettingsPatch): Promise<{ ok: boolean; message: string }> {
+    this.guard();
+    const s = this.settings.get(listingRef);
+    if (!s) return { ok: false, message: "Not one of your listings." };
+    const { addBlocks, removeBlockStarts, ...rest } = patch;
+    Object.assign(s, rest);
+    if (removeBlockStarts) s.blocks = s.blocks.filter((b) => !removeBlockStarts.some((r) => r.getTime() === b.start.getTime()));
+    if (addBlocks) s.blocks.push(...addBlocks);
+    return { ok: true, message: "Showing settings saved." };
+  }
+
+  async respondToShowing(ref: string, response: ShowingResponse): Promise<{ ok: boolean; message: string }> {
+    this.guard();
+    const i = this.incoming.find((x) => x.brokerbayRef === ref);
+    if (!i) return { ok: false, message: "No such showing request." };
+    if (response.kind === "approve") i.status = "confirmed";
+    else if (response.kind === "deny") i.status = "declined";
+    else i.note = `Suggested ${response.startsAt.toISOString()}`;
+    return { ok: true, message: response.kind === "suggest" ? "New time suggested to the showing agent." : `Request ${response.kind === "approve" ? "approved" : "denied"}.` };
+  }
+
   async ensureLoggedIn(): Promise<LoginState> {
     return this.expired
-      ? { status: "needs_login", message: "BrokerBay sign-in expired. Run `npm run brokerbay:login` on the Mac." }
+      ? { status: "needs_login", message: "BrokerBay sign-in failed (mock)." }
       : { status: "ready" };
   }
 

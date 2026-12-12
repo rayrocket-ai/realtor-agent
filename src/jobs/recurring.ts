@@ -9,6 +9,8 @@ export const RECURRING_JOBS: Record<string, { hour: number; minute: number; week
   "buyer-weekly-update": { hour: 8, minute: 0, weekday: 1 },
   "lead-reactivation": { hour: 10, minute: 0 },
   "listing-matcher": { hour: 9, minute: 0 },
+  "brokerbay-digest-morning": { hour: 7, minute: 15 },
+  "brokerbay-digest-evening": { hour: 18, minute: 30 },
 };
 
 /** Next wall-clock occurrence of hour:minute in tz, from `from`. */

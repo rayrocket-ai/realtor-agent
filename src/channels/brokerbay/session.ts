@@ -1,17 +1,18 @@
 /**
- * One shared browser session for everything BrokerBay: the UI fallback client,
- * in-page API calls, and the discovery tools. Login is done by a human once
- * (`npm run brokerbay:login`, Honeywell/Supra SSO + MFA); the resulting storage
- * state is saved to disk and reused until it expires.
+ * One shared, always-on browser for everything BrokerBay. It uses a persistent
+ * Chromium profile (BROKERBAY_DATA_DIR/profile), so BrokerBay and Honeywell
+ * keep treating it as the same trusted device, and it signs itself back in
+ * when needed (login.ts). A storage-state copy (state.json) is kept as a backup.
  */
 import fs from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import type { Browser, BrowserContext, LaunchOptions, Page } from "playwright-core";
+import type { BrowserContext, LaunchOptions, Page } from "playwright-core";
 import { config } from "../../config.js";
 
 export interface BrokerBayPaths {
   dataDir: string;
+  profileDir: string;
   statePath: string;
   debugDir: string;
   discoveryDir: string;
@@ -21,14 +22,17 @@ export function brokerbayPaths(): BrokerBayPaths {
   const dataDir = path.resolve(config().BROKERBAY_DATA_DIR);
   return {
     dataDir,
+    profileDir: path.join(dataDir, "profile"),
     statePath: path.join(dataDir, "state.json"),
     debugDir: path.join(dataDir, "debug"),
     discoveryDir: path.join(dataDir, "discovery"),
   };
 }
 
+/** A signed-in browser profile exists (or auto sign-in is configured). */
 export function hasSavedLogin(): boolean {
-  return existsSync(brokerbayPaths().statePath);
+  const p = brokerbayPaths();
+  return existsSync(p.profileDir) || existsSync(p.statePath) || config().brokerbayAutoLogin;
 }
 
 /** Browser launch options: explicit executable, else a channel ("chrome" on macOS by default). */
@@ -60,32 +64,33 @@ export async function saveStorageState(context: BrowserContext, statePath = brok
 
 export interface OpenOptions {
   headless?: boolean;
-  /** Load the saved login (default true). */
-  useSavedLogin?: boolean;
   recordHarPath?: string;
+  /** Profile directory (default: the bot's own profile). */
+  profileDir?: string;
 }
 
-export async function openBrowserContext(opts: OpenOptions = {}): Promise<{ browser: Browser; context: BrowserContext }> {
+/** Launch Chromium on the persistent BrokerBay profile. Only one process can hold a profile at a time. */
+export async function openPersistentContext(opts: OpenOptions = {}): Promise<BrowserContext> {
   const c = config();
   const { chromium } = await import("playwright-core");
-  const headless = opts.headless ?? c.BROWSER_HEADLESS === "true";
-  let browser: Browser;
+  const profileDir = opts.profileDir ?? brokerbayPaths().profileDir;
+  await fs.mkdir(profileDir, { recursive: true });
+  await fs.chmod(profileDir, 0o700).catch(() => {});
   try {
-    browser = await chromium.launch(browserLaunchOptions(headless));
+    return await chromium.launchPersistentContext(profileDir, {
+      ...browserLaunchOptions(opts.headless ?? c.BROWSER_HEADLESS === "true"),
+      viewport: { width: 1360, height: 900 },
+      timezoneId: c.TZ,
+      locale: "en-CA",
+      recordHar: opts.recordHarPath ? { path: opts.recordHarPath, content: "embed", mode: "full" } : undefined,
+    });
   } catch (err) {
-    throw new Error(
-      `Could not start the browser (${(err as Error).message.split("\n")[0]}). On a Mac install Google Chrome, or set BROWSER_EXECUTABLE_PATH.`,
-    );
+    const msg = (err as Error).message.split("\n")[0] ?? "";
+    if (/ProcessSingleton|profile.*in use|SingletonLock/i.test(msg)) {
+      throw new Error("The BrokerBay browser profile is in use by the running bot. Stop the bot first, or use the bot itself.");
+    }
+    throw new Error(`Could not start the browser (${msg}). On a Mac install Google Chrome, or set BROWSER_EXECUTABLE_PATH.`);
   }
-  const statePath = brokerbayPaths().statePath;
-  const context = await browser.newContext({
-    storageState: opts.useSavedLogin !== false && existsSync(statePath) ? statePath : undefined,
-    viewport: { width: 1360, height: 900 },
-    timezoneId: c.TZ,
-    locale: "en-CA",
-    recordHar: opts.recordHarPath ? { path: opts.recordHarPath, content: "embed", mode: "full" } : undefined,
-  });
-  return { browser, context };
 }
 
 class Mutex {
@@ -100,32 +105,33 @@ class Mutex {
   }
 }
 
-/**
- * Long-lived session used by the bot: one browser, one page, every operation
- * serialized (the "sequential queue, one browser" rule).
- */
+/** The bot's long-lived session: one browser, one page, one thing at a time. */
 export class BrokerBaySession {
-  private browser: Browser | undefined;
   private context: BrowserContext | undefined;
   private current: Page | undefined;
   readonly lock = new Mutex();
 
+  constructor(private readonly opts: { profileDir?: string; onContext?: (ctx: BrowserContext) => Promise<void> } = {}) {}
+
   async page(): Promise<Page> {
     if (this.current && !this.current.isClosed()) return this.current;
-    const opened = await openBrowserContext();
-    this.browser = opened.browser;
-    this.context = opened.context;
-    this.current = await this.context.newPage();
+    if (!this.context) {
+      this.context = await openPersistentContext({ profileDir: this.opts.profileDir });
+      await this.opts.onContext?.(this.context);
+    }
+    this.current = this.context.pages()[0] ?? (await this.context.newPage());
     this.current.setDefaultTimeout(15_000);
     this.current.setDefaultNavigationTimeout(45_000);
     return this.current;
   }
 
-  /** Drop the browser so the next call reloads the saved login from disk (after a fresh `brokerbay:login`). */
+  /** Save a storage-state backup after a successful sign-in. */
+  async backup(): Promise<void> {
+    if (this.context) await saveStorageState(this.context).catch(() => {});
+  }
+
   async reset(): Promise<void> {
     await this.context?.close().catch(() => {});
-    await this.browser?.close().catch(() => {});
-    this.browser = undefined;
     this.context = undefined;
     this.current = undefined;
   }

@@ -45,11 +45,22 @@ const envSchema = z.object({
   SHOWING_BOT_WEBHOOK_SECRET: z.string().default(""),
   // Telegram user ids allowed to use the showing bot (comma-separated). Send /whoami to the bot to see yours.
   ALLOWED_TELEGRAM_USER_IDS: z.string().default(""),
+  // Ray's own WhatsApp number(s), messaging the business number through Boosend (comma-separated).
+  ALLOWED_WHATSAPP_NUMBERS: z.string().default(""),
+  // Where the bot reaches Ray first: whatsapp or telegram (the other, then email, are fallbacks).
+  OPERATOR_PRIMARY_CHANNEL: z.enum(["whatsapp", "telegram"]).default("whatsapp"),
 
   // --- BrokerBay (Honeywell/Supra SSO login, done by hand once with `npm run brokerbay:login`) ---
   // mock = in-memory BrokerBay (dev/tests), live = real browser session.
   BROKERBAY_MODE: z.enum(["mock", "live"]).default("mock"),
-  BROKERBAY_URL: z.string().default("https://app.brokerbay.com"),
+  BROKERBAY_URL: z.string().default("https://edge.brokerbay.com"),
+  // Honeywell sign-in (email + password) so the bot can sign itself back in. Server .env only.
+  BROKERBAY_EMAIL: z.string().default(""),
+  BROKERBAY_PASSWORD: z.string().default(""),
+  // Shared secret for POST /webhooks/login-code (e.g. an iPhone Shortcut forwarding a texted code).
+  BROKERBAY_LOGIN_CODE_SECRET: z.string().default(""),
+  // Optional JSON of section routes, e.g. {"showings_seller":"#/my_business/showings/seller"}.
+  BROKERBAY_ROUTES_JSON: z.string().default(""),
   // Saved login (storage state), discovery recordings, and failure screenshots live here.
   BROKERBAY_DATA_DIR: z.string().default("./data/brokerbay"),
   // Hosts treated as BrokerBay's own API when analysing a discovery recording.
@@ -57,7 +68,7 @@ const envSchema = z.object({
   // URL pattern that means "we were sent to a sign-in page" (session expired).
   BROKERBAY_LOGIN_URL_PATTERN: z
     .string()
-    .default("login|signin|sign-in|sso|oauth|authorize|honeywell|okta|microsoftonline|b2clogin|auth0"),
+    .default("(^|\\.)auth\\.|login|signin|sign-in|\\bsso\\b|oauth2?/|/authorize|honeywell|okta|microsoftonline|b2clogin|auth0"),
   // Optional JSON overriding the UI-fallback locators (see src/channels/brokerbay/live.ts).
   BROKERBAY_SELECTORS_JSON: z.string().default(""),
   // How BrokerBay should notify about a booking request: leave empty to keep BrokerBay's default.
@@ -120,6 +131,8 @@ export type Config = z.infer<typeof envSchema> & {
   brokerbayLive: boolean;
   showingBotEnabled: boolean;
   allowedTelegramUserIds: string[];
+  allowedWhatsappNumbers: string[];
+  brokerbayAutoLogin: boolean;
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -152,6 +165,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowedTelegramUserIds: c.ALLOWED_TELEGRAM_USER_IDS.split(",")
       .map((s) => s.trim())
       .filter(Boolean),
+    allowedWhatsappNumbers: c.ALLOWED_WHATSAPP_NUMBERS.split(",")
+      .map((s) => s.replace(/\D/g, ""))
+      .filter((s) => s.length >= 10),
+    brokerbayAutoLogin: Boolean(c.BROKERBAY_EMAIL && c.BROKERBAY_PASSWORD),
   };
 }
 
