@@ -106,9 +106,9 @@ export interface HighLevelMessage {
   status?: string;
 }
 
-/** Contacts whose latest message was on WhatsApp, newest first. */
-export async function latestWhatsappContacts(): Promise<string[]> {
-  const q = new URLSearchParams({ locationId: config().HIGHLEVEL_LOCATION_ID, lastMessageType: "TYPE_WHATSAPP", sortBy: "last_message_date", sort: "desc", limit: "10" });
+/** Contacts whose latest message was on this channel, newest first. */
+export async function latestContacts(type: "TYPE_WHATSAPP" | "TYPE_SMS"): Promise<string[]> {
+  const q = new URLSearchParams({ locationId: config().HIGHLEVEL_LOCATION_ID, lastMessageType: type, sortBy: "last_message_date", sort: "desc", limit: "10" });
   const res = await hl<{ conversations?: Array<{ contactId: string }> }>("GET", `/conversations/search?${q}`, V_CONVERSATIONS);
   return (res.conversations ?? []).map((c) => c.contactId);
 }
@@ -128,9 +128,11 @@ export async function recentMessages(contactId: string): Promise<HighLevelMessag
   return res.messages?.messages ?? [];
 }
 
-export async function sendHighLevelWhatsapp(contactId: string, text: string, from = config().HIGHLEVEL_WHATSAPP_NUMBER): Promise<{ id: string | null }> {
+export type HighLevelMessageType = "WhatsApp" | "SMS";
+
+export async function sendHighLevelMessage(type: HighLevelMessageType, contactId: string, text: string, from = config().HIGHLEVEL_WHATSAPP_NUMBER): Promise<{ id: string | null }> {
   const res = await hl<{ messageId?: string }>("POST", "/conversations/messages", V_CONVERSATIONS, {
-    type: "WhatsApp",
+    type,
     contactId,
     message: text,
     ...(from ? { fromNumber: from } : {}),
@@ -138,7 +140,7 @@ export async function sendHighLevelWhatsapp(contactId: string, text: string, fro
   return { id: res.messageId ?? null };
 }
 
-/** HighLevel accepts a message first and reports a WhatsApp refusal afterwards. */
+/** HighLevel accepts a message first and reports a refusal by the carrier or WhatsApp afterwards. */
 export async function messageFailed(messageId: string): Promise<boolean> {
   const res = await hl<{ message?: HighLevelMessage } & Partial<HighLevelMessage>>("GET", `/conversations/messages/${encodeURIComponent(messageId)}`, V_CONVERSATIONS);
   return /^(failed|undelivered)$/i.test(res.message?.status ?? res.status ?? "");

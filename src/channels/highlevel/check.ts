@@ -1,7 +1,7 @@
 /** Read-only go-live check for the HighLevel connection. Sends nothing and changes nothing. */
 import { config } from "../../config.js";
 import { isAllowedWhatsappNumber, sameNumber } from "../../operator/whatsapp.js";
-import { getUserName, HighLevelError, latestWhatsappContacts, recentMessages, searchContacts, type HighLevelMessage } from "./client.js";
+import { getUserName, HighLevelError, latestContacts, recentMessages, searchContacts, type HighLevelMessage } from "./client.js";
 
 export interface CheckLine {
   ok: boolean;
@@ -39,20 +39,26 @@ export async function checkHighLevel(): Promise<CheckLine[]> {
     if (name !== null) add(true, `Notes will be saved as ${name || "the agent's user"}`);
   }
 
-  const contacts = await attempt("Conversations", "View Conversations", () => latestWhatsappContacts());
+  const contacts = await attempt("Conversations", "View Conversations", async () => [...new Set([...(await latestContacts("TYPE_WHATSAPP")), ...(await latestContacts("TYPE_SMS"))])]);
   if (!contacts) return out;
   let mine: HighLevelMessage | undefined;
   for (const id of contacts) {
     const messages = await attempt("Messages", "View Conversation Messages", () => recentMessages(id));
     if (!messages) return out;
-    mine = messages.find((m) => m.messageType === "TYPE_WHATSAPP" && m.direction === "inbound" && isAllowedWhatsappNumber(m.from ?? null));
+    // Ray texts his other business lines too, so a text counts only if it went to the agent.
+    mine = messages.find(
+      (m) =>
+        m.direction === "inbound" &&
+        isAllowedWhatsappNumber(m.from ?? null) &&
+        (m.messageType === "TYPE_WHATSAPP" || (m.messageType === "TYPE_SMS" && m.to && c.HIGHLEVEL_WHATSAPP_NUMBER && sameNumber(m.to, c.HIGHLEVEL_WHATSAPP_NUMBER))),
+    );
     if (mine) break;
   }
-  if (!mine) add(false, "No WhatsApp message from your number yet: send one to the agent, then run this again");
+  if (!mine) add(false, "No WhatsApp or text message from your number yet: send one to the agent, then run this again");
   else if (!mine.to) add(false, "HighLevel isn't saying which number you wrote to, so the two agents can't be told apart. Send this result to Claude");
   else {
     const who = c.HIGHLEVEL_WHATSAPP_NUMBER && sameNumber(mine.to, c.HIGHLEVEL_WHATSAPP_NUMBER) ? "showings" : c.PAPERWORK_WHATSAPP_NUMBER && sameNumber(mine.to, c.PAPERWORK_WHATSAPP_NUMBER) ? "paperwork" : null;
-    add(who !== null, who ? `Your last WhatsApp message reached the ${who} agent's number` : `Your last WhatsApp message went to a number ending ${mine.to.slice(-4)}, which isn't either agent's`);
+    add(who !== null, who ? `Your last message reached the ${who} agent's number` : `Your last message went to a number ending ${mine.to.slice(-4)}, which isn't either agent's`);
   }
   return out;
 }

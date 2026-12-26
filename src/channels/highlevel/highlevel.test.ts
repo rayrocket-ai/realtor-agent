@@ -115,7 +115,7 @@ describe("WhatsApp in through HighLevel", () => {
   it("ignores other senders, other channels, old messages, and the other agent's number", async () => {
     messages = [
       inbound("a", "book it", { from: "+16475559999" }),
-      inbound("b", "book it", { messageType: "TYPE_SMS" }),
+      inbound("b", "book it", { messageType: "TYPE_EMAIL" }),
       inbound("c", "book it", { direction: "outbound" }),
       inbound("d", "book it", { dateAdded: new Date(Date.now() - 45 * 60_000).toISOString() }),
       inbound("e", "book it", { to: "+16475550002" }),
@@ -156,6 +156,24 @@ describe("WhatsApp out through HighLevel", () => {
     await handleHighLevelContact(RAY);
     await sendToOperator(CHAT, "hi");
     expect(sent).toEqual([{ type: "WhatsApp", contactId: RAY, message: "hi", fromNumber: "+16475550001" }]);
+  });
+
+  it("answers a text with a text, with no 24-hour limit, and switches back to WhatsApp when Ray does", async () => {
+    const sms = { messageType: "TYPE_SMS" };
+    messages = [
+      inbound("t1", "my day?", sms),
+      inbound("t2", "book it", { ...sms, to: "+16475550009" }), // another business line
+      inbound("t3", "book it", { ...sms, from: undefined }),
+      inbound("t4", "SEND 1234", { ...sms, to: "+16475550003" }), // paperwork is WhatsApp only
+    ];
+    expect(await handleHighLevelContact(RAY)).toBe(1);
+    expect(fired).toHaveLength(0);
+    await sendToOperator(CHAT, "x".repeat(2_000));
+    expect(sent.map((s) => s.type)).toEqual(["SMS", "SMS"]);
+    messages = [inbound("m1", "hi")];
+    await handleHighLevelContact(RAY);
+    await sendToOperator(CHAT, "hello");
+    expect(sent.at(-1)).toMatchObject({ type: "WhatsApp", message: "hello" });
   });
 
   it("an update WhatsApp didn't deliver goes to the next channel instead", async () => {
@@ -233,7 +251,7 @@ describe("go-live check", () => {
   it("names the missing permission, the missing message, and a missing number", async () => {
     withContact();
     failWith = { match: /contacts/, status: 401 };
-    expect(await bad()).toEqual([expect.stringContaining('"View Contacts"'), expect.stringContaining("No WhatsApp message")]);
+    expect(await bad()).toEqual([expect.stringContaining('"View Contacts"'), expect.stringContaining("No WhatsApp or text message")]);
     failWith = null;
     messages = [inbound("m1", "hi", { to: undefined })];
     expect(await bad()).toEqual([expect.stringContaining("which number you wrote to")]);

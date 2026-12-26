@@ -54,14 +54,14 @@ The script installs Docker, sets up the firewall, generates passwords, asks for 
 ### 2b. Connect HighLevel (your WhatsApp chat with the showings agent, and client notes)
 
 1. **Token:** Settings > Private Integrations. Allow view and edit for contacts, conversations and messages, plus view users.
-2. **Number:** buy one in Settings > Phone Numbers, then connect it in Settings > WhatsApp. Put it in `HIGHLEVEL_WHATSAPP_NUMBER`. Messages to any other number are left alone.
+2. **Number:** use a number already in Settings > Phone Numbers and put it in `HIGHLEVEL_WHATSAPP_NUMBER`. Text messages work right away. For WhatsApp, also connect it in Settings > WhatsApp. The agent replies the way you last wrote. Messages to any other number are left alone.
 3. **User (optional):** add the agent in Settings > Users with the User role, and put its id in `HIGHLEVEL_AGENT_USER_ID` so notes carry its name.
-4. **Workflow:** trigger *Customer Replied*, with Reply Channel = WhatsApp and a tag only your own contact has. Action *Custom Webhook*, event CUSTOM, method POST, content type `application/json`:
+4. **Workflow:** trigger *Customer Replied*, with Reply Channel = SMS (add a second trigger for WhatsApp once connected) and a tag only your own contact has. Action *Custom Webhook*, event CUSTOM, method POST, content type `application/json`:
    - URL `https://YOUR_DOMAIN/webhooks/highlevel`
    - Header `x-webhook-secret`: the `HIGHLEVEL_WEBHOOK_SECRET` the bootstrap printed
    - Raw body `{"contact_id":"{{contact.id}}"}`
 5. Turn off any Conversation AI bot on that number, or both will answer.
-6. Send the agent a WhatsApp message, then run `docker compose exec app node dist/cli/highlevel-check.js`. It lists anything still missing. It only reads.
+6. Send the agent a message, then run `docker compose exec app node dist/cli/highlevel-check.js`. It lists anything still missing. It only reads.
 
 The webhook only says who wrote. The agent reads the message back from HighLevel, answers only numbers in `ALLOWED_WHATSAPP_NUMBERS`, and handles each message once. Showings that are booked, moved, cancelled or changed are noted on the client's record when exactly one client has that full name; otherwise the agent asks which client it is. Lockbox codes and access instructions are never put in a note.
 

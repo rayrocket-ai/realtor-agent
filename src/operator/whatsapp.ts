@@ -9,11 +9,12 @@
  */
 import { config } from "../config.js";
 import { sendBoosendMessage } from "../channels/boosend/client.js";
-import { messageFailed, sendHighLevelWhatsapp } from "../channels/highlevel/client.js";
+import { messageFailed, sendHighLevelMessage, type HighLevelMessageType } from "../channels/highlevel/client.js";
 import { getAppState, setAppState } from "../showing-agent/store.js";
 import type { OperatorChannel, OperatorMessage } from "./channel.js";
 
 const MAX = 3_800;
+const SMS_MAX = 1_400;
 
 export function digitsOnly(phone: string): string {
   return phone.replace(/\D/g, "");
@@ -38,17 +39,23 @@ export function highLevelAddress(contactId: string): string {
 
 const WINDOW_MS = 24 * 60 * 60 * 1000 - 5 * 60 * 1000;
 
-/** WhatsApp's 24-hour window runs from Ray's last message. */
-export async function rememberWhatsappInbound(address: string, at: Date): Promise<void> {
-  await setAppState(`wa_last_in:${address}`, at.toISOString());
+/** Replies go out the way Ray last wrote. WhatsApp's 24-hour window runs from his last WhatsApp message. */
+export async function rememberHighLevelInbound(address: string, at: Date, type: HighLevelMessageType): Promise<void> {
+  await setAppState(`hl_type:${address}`, type);
+  if (type === "WhatsApp") await setAppState(`wa_last_in:${address}`, at.toISOString());
 }
 
 async function sendViaHighLevel(address: string, text: string): Promise<{ ref: string | null }> {
+  const contactId = address.slice(HL.length);
+  let ref: string | null = null;
+  if ((await getAppState<string>(`hl_type:${address}`)) === "SMS") {
+    for (const part of chunks(text, SMS_MAX)) ref = (await sendHighLevelMessage("SMS", contactId, part)).id;
+    return { ref };
+  }
   const last = await getAppState<string>(`wa_last_in:${address}`);
   // HighLevel accepts a late message and WhatsApp drops it, so refuse it here and let the fallback run.
   if (!last || Date.now() - Date.parse(last) > WINDOW_MS) throw new Error("WhatsApp's 24-hour window is closed");
-  let ref: string | null = null;
-  for (const part of chunks(text)) ref = (await sendHighLevelWhatsapp(address.slice(HL.length), part)).id;
+  for (const part of chunks(text)) ref = (await sendHighLevelMessage("WhatsApp", contactId, part)).id;
   return { ref };
 }
 
@@ -56,13 +63,13 @@ export async function rememberWhatsappConversation(contactId: string, conversati
   if (conversationId) await setAppState(`wa_conv:${contactId}`, conversationId);
 }
 
-function chunks(text: string): string[] {
-  if (text.length <= MAX) return [text];
+function chunks(text: string, max = MAX): string[] {
+  if (text.length <= max) return [text];
   const out: string[] = [];
   let rest = text;
-  while (rest.length > MAX) {
-    const cut = rest.lastIndexOf("\n", MAX);
-    const at = cut > MAX / 2 ? cut : MAX;
+  while (rest.length > max) {
+    const cut = rest.lastIndexOf("\n", max);
+    const at = cut > max / 2 ? cut : max;
     out.push(rest.slice(0, at));
     rest = rest.slice(at).replace(/^\n/, "");
   }

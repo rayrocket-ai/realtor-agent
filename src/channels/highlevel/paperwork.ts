@@ -5,7 +5,7 @@
  */
 import { config } from "../../config.js";
 import { claimOnce, releaseClaim } from "../../showing-agent/store.js";
-import { sendHighLevelWhatsapp, type HighLevelMessage } from "./client.js";
+import { sendHighLevelMessage, type HighLevelMessage } from "./client.js";
 
 /** Refused before anything started; safe to try again. */
 class NotStarted extends Error {}
@@ -55,7 +55,7 @@ export async function forwardToPaperworkAgent(contactId: string, messages: HighL
       outcome === "refused"
         ? "The paperwork agent couldn't start, so nothing was done. Its connection needs checking (PAPERWORK_TASK_ID and PAPERWORK_TASK_TOKEN on the server)."
         : "I couldn't confirm the paperwork agent started. If you hear nothing in 10 minutes, send your message again.";
-    await sendHighLevelWhatsapp(contactId, text, c.PAPERWORK_WHATSAPP_NUMBER).catch((err) => console.error("[paperwork] could not tell Ray:", (err as Error).message));
+    await sendHighLevelMessage("WhatsApp", contactId, text, c.PAPERWORK_WHATSAPP_NUMBER).catch((err) => console.error("[paperwork] could not tell Ray:", (err as Error).message));
   }
   return claimed.length;
 }
