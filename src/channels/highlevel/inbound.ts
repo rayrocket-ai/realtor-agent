@@ -9,16 +9,22 @@ import { handleOperatorInbound } from "../../operator/inbound.js";
 import { digitsOnly, highLevelAddress, isAllowedWhatsappNumber, rememberWhatsappInbound, sameNumber } from "../../operator/whatsapp.js";
 import { claimOnce, releaseClaim } from "../../showing-agent/store.js";
 import { getContact, recentMessages, type HighLevelMessage } from "./client.js";
+import { forwardToPaperworkAgent } from "./paperwork.js";
 
 const MAX_AGE_MS = 30 * 60 * 1000;
 
-/** WhatsApp messages from the last 30 minutes that were sent to this agent's number, oldest first. */
+function isForPaperwork(m: HighLevelMessage): boolean {
+  const number = config().PAPERWORK_WHATSAPP_NUMBER;
+  return Boolean(number && m.to && sameNumber(m.to, number));
+}
+
+/** WhatsApp messages from the last 30 minutes that were sent to one of the agents' numbers, oldest first. */
 export function freshWhatsappMessages(messages: HighLevelMessage[], now = Date.now()): HighLevelMessage[] {
   const mine = config().HIGHLEVEL_WHATSAPP_NUMBER;
   return messages
     .filter((m) => m.messageType === "TYPE_WHATSAPP" && m.direction === "inbound")
     .filter((m) => now - Date.parse(m.dateAdded) <= MAX_AGE_MS)
-    .filter((m) => !mine || !m.to || sameNumber(m.to, mine)) // another agent's number: not ours
+    .filter((m) => isForPaperwork(m) || !mine || !m.to || sameNumber(m.to, mine)) // any other number: not ours
     .sort((a, b) => Date.parse(a.dateAdded) - Date.parse(b.dateAdded));
 }
 
@@ -29,6 +35,7 @@ export async function handleHighLevelContact(contactId: string): Promise<number>
 
   let contactPhone: string | null | undefined;
   let taken = 0;
+  const paperwork: HighLevelMessage[] = [];
   for (const m of fresh) {
     let phone = m.from ?? null;
     if (!phone) {
@@ -36,6 +43,11 @@ export async function handleHighLevelContact(contactId: string): Promise<number>
       phone = contactPhone;
     }
     if (!isAllowedWhatsappNumber(phone)) continue; // clients stay with HighLevel; this bot answers only Ray
+
+    if (isForPaperwork(m)) {
+      paperwork.push(m);
+      continue;
+    }
 
     // Exactly once: a repeated "yes" must never confirm a later proposal.
     const claim = `hl_msg:${m.id}`;
@@ -57,5 +69,6 @@ export async function handleHighLevelContact(contactId: string): Promise<number>
       throw err;
     }
   }
+  if (paperwork.length) taken += await forwardToPaperworkAgent(contactId, paperwork);
   return taken;
 }

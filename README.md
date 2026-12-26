@@ -64,7 +64,16 @@ The script installs Docker, sets up the firewall, generates passwords, asks for 
 
 The webhook only says who wrote. The agent reads the message back from HighLevel, answers only numbers in `ALLOWED_WHATSAPP_NUMBERS`, and handles each message once. Showings that are booked, moved, cancelled or changed are noted on the client's record when exactly one client has that full name; otherwise the agent asks which client it is. Lockbox codes and access instructions are never put in a note.
 
-### 2c. Connect Boosend (optional: leads on WhatsApp/Instagram)
+### 2c. Connect the paperwork agent (optional)
+
+The paperwork agent is a Claude scheduled task with its own WhatsApp number. The same workflow serves both agents: the server looks at which number you wrote to.
+
+1. Connect a second number in HighLevel (Settings > WhatsApp) and put it in `PAPERWORK_WHATSAPP_NUMBER`.
+2. Open the task at claude.ai/code/routines > Edit > Trigger > + > API. Generate a token (shown once). Put it in `PAPERWORK_TASK_TOKEN` and the task's `trig_...` ID in `PAPERWORK_TASK_ID`, on the server only.
+
+Only messages from `ALLOWED_WHATSAPP_NUMBERS` start it, once per message. Claude allows 30 starts an hour per task.
+
+### 2d. Connect Boosend (optional: leads on WhatsApp/Instagram)
 
 In Boosend's webhook settings, set:
 

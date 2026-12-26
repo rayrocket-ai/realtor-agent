@@ -116,8 +116,7 @@ export async function recentMessages(contactId: string): Promise<HighLevelMessag
   return res.messages?.messages ?? [];
 }
 
-export async function sendHighLevelWhatsapp(contactId: string, text: string): Promise<{ id: string | null }> {
-  const from = config().HIGHLEVEL_WHATSAPP_NUMBER;
+export async function sendHighLevelWhatsapp(contactId: string, text: string, from = config().HIGHLEVEL_WHATSAPP_NUMBER): Promise<{ id: string | null }> {
   const res = await hl<{ messageId?: string }>("POST", "/conversations/messages", V_CONVERSATIONS, {
     type: "WhatsApp",
     contactId,

@@ -63,7 +63,7 @@ fi
 
 say "BrokerBay showings agent"
 ensure_key() { grep -q "^$1=" .env || echo "$1=" >> .env; }
-for k in BROKERBAY_MODE BROKERBAY_EMAIL BROKERBAY_PASSWORD BROKERBAY_LOGIN_CODE_SECRET ALLOWED_WHATSAPP_NUMBERS HIGHLEVEL_API_TOKEN HIGHLEVEL_LOCATION_ID HIGHLEVEL_WEBHOOK_SECRET HIGHLEVEL_WHATSAPP_NUMBER HIGHLEVEL_AGENT_USER_ID; do ensure_key "$k"; done
+for k in BROKERBAY_MODE BROKERBAY_EMAIL BROKERBAY_PASSWORD BROKERBAY_LOGIN_CODE_SECRET ALLOWED_WHATSAPP_NUMBERS HIGHLEVEL_API_TOKEN HIGHLEVEL_LOCATION_ID HIGHLEVEL_WEBHOOK_SECRET HIGHLEVEL_WHATSAPP_NUMBER HIGHLEVEL_AGENT_USER_ID PAPERWORK_WHATSAPP_NUMBER PAPERWORK_TASK_ID PAPERWORK_TASK_TOKEN; do ensure_key "$k"; done
 if [ -z "$(current BROKERBAY_EMAIL)" ]; then
   sed -i "s|^BROKERBAY_EMAIL=.*|BROKERBAY_EMAIL=$(ask "BrokerBay sign-in email (the Honeywell login)")|" .env
 fi
@@ -83,6 +83,17 @@ fi
 [ -z "$(current HIGHLEVEL_LOCATION_ID)" ] && sed -i "s|^HIGHLEVEL_LOCATION_ID=.*|HIGHLEVEL_LOCATION_ID=$(ask "HighLevel location (sub-account) ID")|" .env
 [ -z "$(current HIGHLEVEL_WHATSAPP_NUMBER)" ] && sed -i "s|^HIGHLEVEL_WHATSAPP_NUMBER=.*|HIGHLEVEL_WHATSAPP_NUMBER=$(ask "The showings agent's WhatsApp number in HighLevel (e.g. +16475550000)")|" .env
 [ -z "$(current HIGHLEVEL_AGENT_USER_ID)" ] && sed -i "s|^HIGHLEVEL_AGENT_USER_ID=.*|HIGHLEVEL_AGENT_USER_ID=$(ask "The agent's HighLevel user ID (enter to skip)")|" .env
+if [ -z "$(current PAPERWORK_WHATSAPP_NUMBER)" ]; then
+  sed -i "s|^PAPERWORK_WHATSAPP_NUMBER=.*|PAPERWORK_WHATSAPP_NUMBER=$(ask "The paperwork agent's WhatsApp number (enter to skip)")|" .env
+fi
+if [ -n "$(current PAPERWORK_WHATSAPP_NUMBER)" ]; then
+  [ -z "$(current PAPERWORK_TASK_ID)" ] && sed -i "s|^PAPERWORK_TASK_ID=.*|PAPERWORK_TASK_ID=$(ask "Paperwork task ID (starts with trig_)")|" .env
+  if [ -z "$(current PAPERWORK_TASK_TOKEN)" ]; then
+    read -r -s -p "Paperwork task token (not shown): " PWTOKEN; echo
+    sed -i "s|^PAPERWORK_TASK_TOKEN=.*|PAPERWORK_TASK_TOKEN=${PWTOKEN}|" .env
+    unset PWTOKEN
+  fi
+fi
 [ -z "$(current HIGHLEVEL_WEBHOOK_SECRET)" ] && set_env HIGHLEVEL_WEBHOOK_SECRET "$(gen)"
 [ -z "$(current BROKERBAY_LOGIN_CODE_SECRET)" ] && set_env BROKERBAY_LOGIN_CODE_SECRET "$(gen)"
 sed -i "s|^BROKERBAY_MODE=.*|BROKERBAY_MODE=live|" .env

@@ -12,6 +12,9 @@ Object.assign(process.env, {
   HIGHLEVEL_WEBHOOK_SECRET: "hook-secret",
   HIGHLEVEL_WHATSAPP_NUMBER: "+16475550001",
   HIGHLEVEL_AGENT_USER_ID: "agentuser1",
+  PAPERWORK_WHATSAPP_NUMBER: "+16475550003",
+  PAPERWORK_TASK_ID: "trig_test",
+  PAPERWORK_TASK_TOKEN: "task-token",
   ALLOWED_WHATSAPP_NUMBERS: "+14165550000",
   SHOWING_BOT_TOKEN: "test:bot",
   ALLOWED_TELEGRAM_USER_IDS: "111",
@@ -35,6 +38,8 @@ let contacts: Array<Record<string, unknown>>;
 let sent: Array<Record<string, unknown>>;
 let notes: Array<{ contactId: string; body: string; userId?: string }>;
 let sentStatus: string;
+let fired: string[];
+let fireStatus: number;
 let failWith: { match: RegExp; status: number } | null;
 
 const inbound = (id: string, body: string, extra: Record<string, unknown> = {}) => ({
@@ -48,11 +53,20 @@ beforeEach(() => {
   contacts = [];
   sent = [];
   notes = [];
+  fired = [];
+  fireStatus = 200;
   sentStatus = "delivered";
   failWith = null;
   setDeliveryCheckMs(0);
   globalThis.fetch = (async (url: string, init: { method: string; body?: string; headers: Record<string, string> }) => {
     const u = new URL(url);
+    if (u.host === "api.anthropic.com") {
+      expect(u.pathname).toBe("/v1/claude_code/routines/trig_test/fire");
+      expect(init.headers.Authorization).toBe("Bearer task-token");
+      if (fireStatus === 0) throw new Error("timed out");
+      fired.push(JSON.parse(init.body!).text);
+      return new Response("{}", { status: fireStatus });
+    }
     expect(u.host).toBe("services.leadconnectorhq.com");
     expect(init.headers.Authorization).toBe("Bearer test-token");
     const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status });
@@ -153,6 +167,45 @@ describe("WhatsApp out through HighLevel", () => {
     await notifyOperators("denied");
     expect(tg.map((m) => m.text)).toEqual(["denied"]);
     expect(enqueued.filter((j) => j.type === "notify-realtor")).toHaveLength(0);
+  });
+});
+
+describe("messages to the paperwork agent's number", () => {
+  const pw = { to: "+16475550003" };
+
+  it("start its task once, and never reach the showings agent", async () => {
+    messages = [inbound("p2", "SEND 4821", pw), inbound("p1", "waiver for 1 A St", pw), inbound("s1", "my day?")];
+    expect(await handleHighLevelContact(RAY)).toBe(3);
+    expect(await handleHighLevelContact(RAY)).toBe(0);
+    expect(fired).toHaveLength(1);
+    expect(fired[0]).toContain(RAY);
+    expect(fired[0]).toMatch(/p1/);
+    expect(fired[0]).toMatch(/p2/);
+    expect(fired[0]).not.toMatch(/SEND|waiver/); // the agent reads the text from HighLevel itself
+    expect(enqueued.map((j) => j.payload)).toEqual([{ chatKey: CHAT, text: "my day?" }]);
+  });
+
+  it("from anyone but Ray start nothing", async () => {
+    messages = [inbound("p1", "send it", { ...pw, from: "+16475559999" })];
+    expect(await handleHighLevelContact(RAY)).toBe(0);
+    expect(fired).toHaveLength(0);
+  });
+
+  it("are retried when the task is busy", async () => {
+    messages = [inbound("p1", "offer", pw)];
+    fireStatus = 429;
+    await expect(handleHighLevelContact(RAY)).rejects.toThrow(/busy/);
+    fireStatus = 200;
+    expect(await handleHighLevelContact(RAY)).toBe(1);
+  });
+
+  it.each([[401, /couldn't start/], [0, /couldn't confirm/]])("tell Ray, without retrying, when starting fails (%s)", async (status, text) => {
+    messages = [inbound("p1", "offer", pw)];
+    fireStatus = status;
+    expect(await handleHighLevelContact(RAY)).toBe(1);
+    expect(await handleHighLevelContact(RAY)).toBe(0);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ fromNumber: "+16475550003", message: expect.stringMatching(text) });
   });
 });
 

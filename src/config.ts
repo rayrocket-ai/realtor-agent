@@ -41,6 +41,10 @@ const envSchema = z.object({
   HIGHLEVEL_WHATSAPP_NUMBER: z.string().default(""),
   // The agent's own HighLevel user, so notes carry its name (optional).
   HIGHLEVEL_AGENT_USER_ID: z.string().default(""),
+  // The paperwork agent's own WhatsApp number, and the Claude scheduled task that answers it.
+  PAPERWORK_WHATSAPP_NUMBER: z.string().default(""),
+  PAPERWORK_TASK_ID: z.string().default(""),
+  PAPERWORK_TASK_TOKEN: z.string().default(""),
 
   TELEGRAM_BOT_TOKEN: z.string().default(""),
   TELEGRAM_WEBHOOK_SECRET: z.string().default(""),
@@ -134,6 +138,7 @@ export type Config = z.infer<typeof envSchema> & {
   mlsEnabled: boolean;
   voiceEnabled: boolean;
   highLevelEnabled: boolean;
+  paperworkEnabled: boolean;
   brokerbayLive: boolean;
   showingBotEnabled: boolean;
   allowedTelegramUserIds: string[];
@@ -166,6 +171,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       c.ELEVENLABS_PHONE_NUMBER_ID,
     ),
     highLevelEnabled: Boolean(c.HIGHLEVEL_API_TOKEN && c.HIGHLEVEL_LOCATION_ID),
+    paperworkEnabled: Boolean(c.PAPERWORK_WHATSAPP_NUMBER && c.PAPERWORK_TASK_ID && c.PAPERWORK_TASK_TOKEN),
     brokerbayLive: c.BROKERBAY_MODE === "live",
     showingBotEnabled: Boolean(c.SHOWING_BOT_TOKEN),
     allowedTelegramUserIds: c.ALLOWED_TELEGRAM_USER_IDS.split(",")
