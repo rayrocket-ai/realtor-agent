@@ -1,14 +1,15 @@
 /**
- * Ray's WhatsApp chat with the bot, through Boosend (the same WhatsApp Business
- * connection used for leads). Ray writes to the business number from his own
- * phone. WhatsApp via Boosend has no tap buttons here, so cards end with
- * "reply YES / NO", which inbound.ts handles without the model.
+ * Ray's WhatsApp chat with the bot, through HighLevel (addresses starting with
+ * "hl:") or Boosend. Ray writes to the agent's number from his own phone. There
+ * are no tap buttons here, so cards end with "reply YES / NO", which inbound.ts
+ * handles without the model.
  *
  * WhatsApp only allows free-form messages within 24h of Ray's last message; a
  * failed send throws so notifyOperators can fall back to Telegram or email.
  */
 import { config } from "../config.js";
 import { sendBoosendMessage } from "../channels/boosend/client.js";
+import { messageFailed, sendHighLevelWhatsapp } from "../channels/highlevel/client.js";
 import { getAppState, setAppState } from "../showing-agent/store.js";
 import type { OperatorChannel, OperatorMessage } from "./channel.js";
 
@@ -23,6 +24,32 @@ export function isAllowedWhatsappNumber(phone: string | null | undefined, allowe
   if (!phone) return false;
   const d = digitsOnly(phone).slice(-10);
   return d.length === 10 && allowed.some((a) => a.slice(-10) === d);
+}
+
+export function sameNumber(a: string, b: string): boolean {
+  const x = digitsOnly(a).slice(-10);
+  return x.length === 10 && x === digitsOnly(b).slice(-10);
+}
+
+const HL = "hl:";
+export function highLevelAddress(contactId: string): string {
+  return `${HL}${contactId}`;
+}
+
+const WINDOW_MS = 24 * 60 * 60 * 1000 - 5 * 60 * 1000;
+
+/** WhatsApp's 24-hour window runs from Ray's last message. */
+export async function rememberWhatsappInbound(address: string, at: Date): Promise<void> {
+  await setAppState(`wa_last_in:${address}`, at.toISOString());
+}
+
+async function sendViaHighLevel(address: string, text: string): Promise<{ ref: string | null }> {
+  const last = await getAppState<string>(`wa_last_in:${address}`);
+  // HighLevel accepts a late message and WhatsApp drops it, so refuse it here and let the fallback run.
+  if (!last || Date.now() - Date.parse(last) > WINDOW_MS) throw new Error("WhatsApp's 24-hour window is closed");
+  let ref: string | null = null;
+  for (const part of chunks(text)) ref = (await sendHighLevelWhatsapp(address.slice(HL.length), part)).id;
+  return { ref };
 }
 
 export async function rememberWhatsappConversation(contactId: string, conversationId: string | null): Promise<void> {
@@ -43,10 +70,17 @@ function chunks(text: string): string[] {
   return out;
 }
 
+let deliveryCheckMs = 4_000;
+/** Tests only. */
+export function setDeliveryCheckMs(ms: number): void {
+  deliveryCheckMs = ms;
+}
+
 export function whatsappOperatorChannel(): OperatorChannel {
   return {
     supportsButtons: false,
     async send(contactId: string, msg: OperatorMessage) {
+      if (contactId.startsWith(HL)) return sendViaHighLevel(contactId, msg.text);
       if (!config().boosendEnabled) {
         console.log(`[whatsapp:dry-run] -> ${contactId}: ${msg.text.slice(0, 300)}`);
         return { ref: null };
@@ -58,6 +92,11 @@ export function whatsappOperatorChannel(): OperatorChannel {
         ref = res.id;
       }
       return { ref };
+    },
+    async delivered(address: string, ref: string) {
+      if (!address.startsWith(HL)) return true;
+      await new Promise((r) => setTimeout(r, deliveryCheckMs));
+      return !(await messageFailed(ref).catch(() => false));
     },
     async clearButtons() {},
     async typing() {},

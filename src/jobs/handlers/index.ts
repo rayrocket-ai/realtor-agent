@@ -12,6 +12,7 @@ import { showingAgentTurnHandler, operatorActionHandler } from "./showing-agent.
 import { brokerbayStatusSyncHandler } from "./brokerbay-status-sync.js";
 import { brokerbayKeepaliveHandler } from "./brokerbay-keepalive.js";
 import { brokerbayMorningDigestHandler, brokerbayEveningDigestHandler } from "./brokerbay-digest.js";
+import { highLevelInboundHandler, highLevelNoteHandler } from "./highlevel.js";
 
 export type JobHandler = (payload: Record<string, unknown>) => Promise<void>;
 
@@ -33,5 +34,7 @@ export const handlers: Record<string, JobHandler> = {
   "brokerbay-status-sync": brokerbayStatusSyncHandler,
   "brokerbay-keepalive": brokerbayKeepaliveHandler,
   "brokerbay-digest-morning": brokerbayMorningDigestHandler,
+  "highlevel-inbound": highLevelInboundHandler,
+  "highlevel-note": highLevelNoteHandler,
   "brokerbay-digest-evening": brokerbayEveningDigestHandler,
 };

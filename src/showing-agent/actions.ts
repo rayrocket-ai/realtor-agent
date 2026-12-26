@@ -17,6 +17,7 @@ import { createEvent, deleteEvent, updateEvent } from "../channels/gcal/client.j
 import { nearestAllowedStarts } from "../showings/scheduler.js";
 import { renderTourSummaryHtml, renderTourSummaryText } from "../showings/summary.js";
 import type { PendingAction, ShowingRequest } from "../db/schema.js";
+import { queueNoteForAction } from "./crm-notes.js";
 import { alertSessionExpired, clearSessionAlert } from "./alerts.js";
 import {
   createAction,
@@ -191,6 +192,7 @@ export async function executeAction(id: string): Promise<ActionReport> {
     result: report.text.slice(0, 4000),
     error: report.ok ? null : report.text.slice(0, 500),
   });
+  await queueNoteForAction(claimed).catch((err) => console.error("[crm-notes]", (err as Error).message));
   return report;
 }
 

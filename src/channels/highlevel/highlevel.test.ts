@@ -1,0 +1,215 @@
+import Fastify from "fastify";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const enqueued: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+vi.mock("../../jobs/queue.js", () => ({ enqueue: async (j: { type: string; payload?: Record<string, unknown> }) => void enqueued.push(j) }));
+vi.mock("../../jobs/worker.js", () => ({ kickWorker: () => {} }));
+vi.mock("../../showing-agent/store.js", () => import("../../showing-agent/test-store.js"));
+
+Object.assign(process.env, {
+  HIGHLEVEL_API_TOKEN: "test-token",
+  HIGHLEVEL_LOCATION_ID: "loc1",
+  HIGHLEVEL_WEBHOOK_SECRET: "hook-secret",
+  HIGHLEVEL_WHATSAPP_NUMBER: "+16475550001",
+  HIGHLEVEL_AGENT_USER_ID: "agentuser1",
+  ALLOWED_WHATSAPP_NUMBERS: "+14165550000",
+  SHOWING_BOT_TOKEN: "test:bot",
+  ALLOWED_TELEGRAM_USER_IDS: "111",
+});
+
+import { state, createShowingRequests } from "../../showing-agent/test-store.js";
+import { handleHighLevelContact } from "./inbound.js";
+import { notifyOperators, registerOperatorChannel, sendToOperator, type OperatorMessage } from "../../operator/channel.js";
+import { setDeliveryCheckMs } from "../../operator/whatsapp.js";
+import { proposeAction } from "../../showing-agent/actions.js";
+import { queueShowingNote, saveShowingNote } from "../../showing-agent/crm-notes.js";
+import { executeShowingTool, showingToolDefinitions } from "../../showing-agent/tools.js";
+import { webhookRoutes } from "../../server/routes/webhooks.js";
+
+const RAY = "rayContact01";
+const CHAT = `whatsapp:hl:${RAY}`;
+const realFetch = globalThis.fetch;
+
+let messages: Array<Record<string, unknown>>;
+let contacts: Array<Record<string, unknown>>;
+let sent: Array<Record<string, unknown>>;
+let notes: Array<{ contactId: string; body: string; userId?: string }>;
+let sentStatus: string;
+let failWith: { match: RegExp; status: number } | null;
+
+const inbound = (id: string, body: string, extra: Record<string, unknown> = {}) => ({
+  id, body, messageType: "TYPE_WHATSAPP", direction: "inbound", dateAdded: new Date().toISOString(), from: "+14165550000", to: "+16475550001", ...extra,
+});
+
+beforeEach(() => {
+  state.reset();
+  enqueued.length = 0;
+  messages = [];
+  contacts = [];
+  sent = [];
+  notes = [];
+  sentStatus = "delivered";
+  failWith = null;
+  setDeliveryCheckMs(0);
+  globalThis.fetch = (async (url: string, init: { method: string; body?: string; headers: Record<string, string> }) => {
+    const u = new URL(url);
+    expect(u.host).toBe("services.leadconnectorhq.com");
+    expect(init.headers.Authorization).toBe("Bearer test-token");
+    const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status });
+    if (failWith?.match.test(u.pathname)) return json({ message: "no" }, failWith.status);
+    const body = init.body ? JSON.parse(init.body) : {};
+    if (u.pathname === "/conversations/search") return json({ conversations: [{ id: "conv1", contactId: u.searchParams.get("contactId") }] });
+    if (u.pathname === "/conversations/conv1/messages") return json({ messages: { messages } });
+    if (u.pathname === "/conversations/messages") { sent.push(body); return json({ messageId: `out${sent.length}` }); }
+    if (u.pathname.startsWith("/conversations/messages/")) return json({ message: { status: sentStatus } });
+    if (u.pathname === "/contacts/search") return json({ contacts });
+    const note = u.pathname.match(/^\/contacts\/([^/]+)\/notes$/);
+    if (note) { notes.push({ contactId: note[1]!, ...body }); return json({ note: {} }); }
+    const one = u.pathname.match(/^\/contacts\/([^/]+)$/);
+    if (one) return json({ contact: contacts.find((c) => c.id === one[1]) });
+    throw new Error(`unexpected ${u.pathname}`);
+  }) as unknown as typeof fetch;
+});
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  registerOperatorChannel("telegram", undefined);
+});
+
+describe("WhatsApp in through HighLevel", () => {
+  it("turns Ray's message into one agent turn, however often the webhook repeats", async () => {
+    messages = [inbound("m1", "what's my day?")];
+    expect(await handleHighLevelContact(RAY)).toBe(1);
+    expect(await handleHighLevelContact(RAY)).toBe(0);
+    expect(enqueued).toEqual([expect.objectContaining({ type: "showing-agent-turn", payload: { chatKey: CHAT, text: "what's my day?" } })]);
+  });
+
+  it("a repeated YES never confirms a later proposal", async () => {
+    const make = () => proposeAction({ chatKey: CHAT, kind: "book_tour", payload: { tourId: "t" }, summary: "s" });
+    const first = await make();
+    messages = [inbound("m1", "yes")];
+    await handleHighLevelContact(RAY);
+    expect(enqueued.at(-1)).toMatchObject({ type: "operator-action", payload: { actionId: first.id, decision: "confirm" } });
+    first.status = "done";
+    await make();
+    await handleHighLevelContact(RAY);
+    expect(enqueued).toHaveLength(1);
+  });
+
+  it("ignores other senders, other channels, old messages, and the other agent's number", async () => {
+    messages = [
+      inbound("a", "book it", { from: "+16475559999" }),
+      inbound("b", "book it", { messageType: "TYPE_SMS" }),
+      inbound("c", "book it", { direction: "outbound" }),
+      inbound("d", "book it", { dateAdded: new Date(Date.now() - 45 * 60_000).toISOString() }),
+      inbound("e", "book it", { to: "+16475550002" }),
+    ];
+    expect(await handleHighLevelContact(RAY)).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("falls back to the contact's phone when a message has no sender", async () => {
+    contacts = [{ id: RAY, firstName: "Ray", phone: "+16475559999" }];
+    messages = [inbound("m1", "hi", { from: undefined })];
+    expect(await handleHighLevelContact(RAY)).toBe(0);
+    contacts = [{ id: RAY, firstName: "Ray", phone: "+1 416-555-0000" }];
+    expect(await handleHighLevelContact(RAY)).toBe(1);
+  });
+
+  it("webhook needs the secret, and retries later when HighLevel is down", async () => {
+    const app = Fastify();
+    await app.register(webhookRoutes);
+    const post = (secret: string, payload: object) => app.inject({ method: "POST", url: "/webhooks/highlevel", headers: { "x-webhook-secret": secret }, payload });
+    messages = [inbound("m1", "hello")];
+    expect((await post("wrong", { contact_id: RAY })).statusCode).toBe(401);
+    expect((await post("hook-secret", { contact_id: "../../users" })).statusCode).toBe(400);
+    expect(enqueued).toHaveLength(0);
+    expect((await post("hook-secret", { contact_id: RAY })).json()).toEqual({ ok: true, handled: 1 });
+    failWith = { match: /search/, status: 500 };
+    expect((await post("hook-secret", { contact_id: RAY })).json()).toEqual({ ok: true, queued: true });
+    expect(enqueued.at(-1)).toMatchObject({ type: "highlevel-inbound", payload: { contactId: RAY } });
+    await app.close();
+  });
+});
+
+describe("WhatsApp out through HighLevel", () => {
+  it("replies from the agent's number, only inside the 24-hour window", async () => {
+    await expect(sendToOperator(CHAT, "hi")).rejects.toThrow(/24-hour/);
+    messages = [inbound("m1", "hello")];
+    await handleHighLevelContact(RAY);
+    await sendToOperator(CHAT, "hi");
+    expect(sent).toEqual([{ type: "WhatsApp", contactId: RAY, message: "hi", fromNumber: "+16475550001" }]);
+  });
+
+  it("an update WhatsApp didn't deliver goes to the next channel instead", async () => {
+    const tg: OperatorMessage[] = [];
+    registerOperatorChannel("telegram", { async send(_t, m) { tg.push(m); return { ref: null }; }, async clearButtons() {}, async typing() {} });
+    messages = [inbound("m1", "hello")];
+    await handleHighLevelContact(RAY);
+    await notifyOperators("confirmed");
+    expect(enqueued.filter((j) => j.type === "notify-realtor")).toHaveLength(0);
+    sentStatus = "failed";
+    await notifyOperators("denied");
+    expect(tg.map((m) => m.text)).toEqual(["denied"]);
+    expect(enqueued.filter((j) => j.type === "notify-realtor")).toHaveLength(0);
+  });
+});
+
+describe("client notes", () => {
+  const booked = (clientName: string) =>
+    createShowingRequests([{ propertyAddress: "1 A St", mlsNumber: "N123", clientName, tourId: "tour1", status: "confirmed", lockboxCode: "4821", instructions: "Alarm 9911", startsAt: new Date(Date.now() + 86_400_000), endsAt: new Date(Date.now() + 88_000_000) }]);
+  const run = async (clientName: string, key = "k") => {
+    const rows = await booked(clientName);
+    await queueShowingNote(rows, key, CHAT);
+    await saveShowingNote(enqueued.at(-1)!.payload!);
+    return rows;
+  };
+  beforeEach(async () => {
+    messages = [inbound("m0", "hello")];
+    await handleHighLevelContact(RAY);
+    enqueued.length = 0;
+  });
+
+  it("saves one note under the agent's user, without access codes", async () => {
+    contacts = [{ id: "client0001", firstName: "Sam", lastName: "Lee" }, { id: "client0002", firstName: "Samuel", lastName: "Lee" }];
+    await run("sam lee");
+    await saveShowingNote(enqueued.at(-1)!.payload!); // job retried
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({ contactId: "client0001", userId: "agentuser1" });
+    expect(notes[0]!.body).toContain("1 A St (MLS N123)");
+    expect(notes[0]!.body).not.toMatch(/4821|9911/);
+  });
+
+  it("asks once instead of guessing, then remembers Ray's answer", async () => {
+    contacts = [{ id: "client0001", firstName: "Sam", lastName: "Lee" }, { id: "client0002", firstName: "Sam", lastName: "Lee" }];
+    const rows = await run("Sam Lee");
+    await run("Sam Lee", "k2");
+    expect(notes).toHaveLength(0);
+    expect(sent.filter((s) => /2 clients are named/.test(String(s.message)))).toHaveLength(1);
+
+    const ctx = { chatKey: CHAT, turnStartedAt: new Date(), proposedActionIds: [] };
+    expect(showingToolDefinitions().map((t) => t.name)).toEqual(expect.arrayContaining(["find_client", "save_client_note"]));
+    const saved = await executeShowingTool("save_client_note", ctx, { contact_id: "client0002", showings_for: "Sam Lee" });
+    expect(saved.result).toBe("Saved on Sam Lee's HighLevel record.");
+    await queueShowingNote(rows, "k3", CHAT);
+    await saveShowingNote(enqueued.at(-1)!.payload!);
+    expect(notes.map((n) => n.contactId)).toEqual(["client0002", "client0002"]);
+  });
+
+  it("never matches on a last name alone, and refuses access codes in a note", async () => {
+    contacts = [{ id: "client0001", lastName: "Lee" }];
+    await run("Lee");
+    expect(notes).toHaveLength(0);
+    const ctx = { chatKey: CHAT, turnStartedAt: new Date(), proposedActionIds: [] };
+    expect((await executeShowingTool("save_client_note", ctx, { contact_id: "client0001", text: "Lockbox is 4821" })).result).toMatch(/Not saved/);
+    expect(notes).toHaveLength(0);
+  });
+
+  it("says once when the token lacks permission", async () => {
+    failWith = { match: /contacts/, status: 401 };
+    await run("Sam Lee");
+    await run("Sam Lee", "k2");
+    expect(sent.filter((s) => /token needs/.test(String(s.message)))).toHaveLength(1);
+  });
+});

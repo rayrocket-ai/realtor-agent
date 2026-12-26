@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import type { ShowingRequest } from "../../db/schema.js";
 import { config } from "../../config.js";
 import { enqueue } from "../queue.js";
 import { brokerBayClient } from "../../channels/brokerbay/client.js";
@@ -5,6 +7,7 @@ import { BrokerBayNotDiscovered, BrokerBaySessionExpired } from "../../channels/
 import { notifyOperators } from "../../operator/channel.js";
 import { expireStaleActions } from "../../showing-agent/actions.js";
 import { alertSessionExpired } from "../../showing-agent/alerts.js";
+import { queueShowingNote } from "../../showing-agent/crm-notes.js";
 import { findStatusChanges } from "../../showing-agent/status-sync.js";
 import { syncIncoming } from "../../showing-agent/listing-side.js";
 import { getTour, listingsByRefs, showingRequestsByTour, trackedShowingRequests, updateShowingRequest } from "../../showing-agent/store.js";
@@ -53,7 +56,9 @@ export const brokerbayStatusSyncHandler: JobHandler = async () => {
     const changes = findStatusChanges(tracked, mine);
     const tours = new Set<string>();
     const loose: string[] = [];
+    const noted: ShowingRequest[] = [];
     for (const ch of changes) {
+      if (ch.status !== ch.row.status) noted.push({ ...ch.row, status: ch.status }); // access details alone aren't noted
       await updateShowingRequest(ch.row.id, {
         status: ch.status,
         brokerbayRef: ch.brokerbayRef ?? ch.row.brokerbayRef,
@@ -62,6 +67,9 @@ export const brokerbayStatusSyncHandler: JobHandler = async () => {
       if (ch.row.tourId) tours.add(ch.row.tourId);
       else loose.push(`${ch.row.propertyAddress}: ${statusLabel(ch.status)}`);
     }
+    // One note per client for everything that changed in this pass.
+    const changeKey = noted.map((r) => `${r.id}:${r.status}:${r.startsAt.getTime()}`).sort().join();
+    await queueShowingNote(noted, `sync:${crypto.createHash("sha256").update(changeKey).digest("hex").slice(0, 32)}`, null);
     for (const tourId of tours) {
       const tour = await getTour(tourId);
       if (!tour) continue;

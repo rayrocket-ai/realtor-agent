@@ -12,6 +12,8 @@ export default defineConfig({
       APPROVAL_TOKEN_SECRET: "test-secret-test-secret",
       REALTOR_NAME: "Ray",
       TZ: "America/Toronto",
+      HIGHLEVEL_API_TOKEN: "", // never pick up a real token from the shell
+      HIGHLEVEL_LOCATION_ID: "",
       ALLOWED_TELEGRAM_USER_IDS: "111",
       SHOWING_BOT_TOKEN: "test:token", // tests register fake channels; the real Telegram API is never called
     },

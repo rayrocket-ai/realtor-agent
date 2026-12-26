@@ -51,7 +51,20 @@ The script installs Docker, sets up the firewall, generates passwords, asks for 
 3. Run: `cd /opt/realtor-agent && docker compose up -d && docker compose exec app npx tsx src/cli/telegram-setup.ts`
 4. Share your bot link (`https://t.me/YourBotUsername`) — anyone who messages it becomes a lead.
 
-### 2b. Connect Boosend (WhatsApp/Instagram)
+### 2b. Connect HighLevel (your WhatsApp chat with the showings agent, and client notes)
+
+1. **Token:** Settings > Private Integrations. Allow view and edit for contacts, conversations and messages, plus view users.
+2. **Number:** buy one in Settings > Phone Numbers, then connect it in Settings > WhatsApp. Put it in `HIGHLEVEL_WHATSAPP_NUMBER`. Messages to any other number are left alone.
+3. **User (optional):** add the agent in Settings > Users with the User role, and put its id in `HIGHLEVEL_AGENT_USER_ID` so notes carry its name.
+4. **Workflow:** trigger *Customer Replied*, with Reply Channel = WhatsApp and a tag only your own contact has. Action *Custom Webhook*, event CUSTOM, method POST, content type `application/json`:
+   - URL `https://YOUR_DOMAIN/webhooks/highlevel`
+   - Header `x-webhook-secret`: the `HIGHLEVEL_WEBHOOK_SECRET` the bootstrap printed
+   - Raw body `{"contact_id":"{{contact.id}}"}`
+5. Turn off any Conversation AI bot on that number, or both will answer.
+
+The webhook only says who wrote. The agent reads the message back from HighLevel, answers only numbers in `ALLOWED_WHATSAPP_NUMBERS`, and handles each message once. Showings that are booked, moved, cancelled or changed are noted on the client's record when exactly one client has that full name; otherwise the agent asks which client it is. Lockbox codes and access instructions are never put in a note.
+
+### 2c. Connect Boosend (optional: leads on WhatsApp/Instagram)
 
 In Boosend's webhook settings, set:
 
@@ -76,7 +89,7 @@ Share `https://YOUR_DOMAIN/connect` as the link in your Instagram/TikTok/Faceboo
 
 ## BrokerBay showings agent
 
-A dedicated agent that runs BrokerBay for you, always on, on both sides. You talk to it on **WhatsApp** (your business number, through Boosend), with Telegram and the dashboard as backups.
+A dedicated agent that runs BrokerBay for you, always on, on both sides. You talk to it on **WhatsApp** (its own number, through HighLevel), with Telegram and the dashboard as backups.
 
 **What it does**
 - **Books showings** you ask for ("N12345678, 44 King St W and 9 Bay St Saturday from 1pm for the Smiths"). It checks each listing's availability, orders the stops by driving time, and chains them back to back: 15–30 min each, capped by the listing's maximum, plus the drive and a 5-minute buffer. A taken time tries +30, −30, then +60 minutes.
@@ -107,7 +120,7 @@ The BrokerBay password, an Anthropic API key, and the Telegram token were pasted
 
 1. **Get into the server without the lost root password.** In the Hetzner Cloud console open the CCX23 and choose **Rebuild** with Ubuntu 24.04, adding your Mac's SSH key. This wipes the server, and nothing was running on it. Or use **Rescue → Reset root password**, which shows a new password in the console.
 2. SSH in and follow [Bootstrap the server](#1-bootstrap-the-server) above. The script now also asks for your BrokerBay email and password (the password isn't shown as you type), and for your own WhatsApp number. It then runs a sign-in check that signs in and reads your buyer showings, and prints where it got stuck if it fails.
-3. **Boosend:** point its webhook at `https://YOUR_DOMAIN/webhooks/boosend` (the script prints the URL and secret). Then message your business WhatsApp number from your own phone, e.g. "what's my day?".
+3. **HighLevel:** follow [Connect HighLevel](#2b-connect-highlevel-your-whatsapp-chat-with-the-showings-agent-and-client-notes) (the script prints the URL and secret). Then message the agent's number from your own phone, e.g. "what's my day?".
 4. **Gmail (for BrokerBay emails and sign-in codes):** in Google Cloud, set the OAuth consent screen to **In production**. In "Testing", Google expires the sign-in every 7 days.
 
 Check anytime:
@@ -131,7 +144,7 @@ npm run brokerbay:analyze
 
 `brokerbay:record` walks you through each task in BrokerBay once, including a pass through every menu item. `brokerbay:analyze` writes the doc.
 
-**WhatsApp's 24-hour rule.** WhatsApp only lets the business number message you freely within 24 hours of your last message. Outside that window, updates fall back to Telegram (if set up), then email. An approved utility template in Boosend removes this limit.
+**WhatsApp's 24-hour rule.** WhatsApp only lets the business number message you freely within 24 hours of your last message. Outside that window, updates fall back to Telegram (if set up), then email.
 
 **Terms.** This is unofficial automation of your own BrokerBay account, at low volume, with you confirming every change. It can break when BrokerBay changes its site, and BrokerBay's terms are worth a read. BrokerBay support: 1-877-699-6787, support@brokerbay.com.
 
@@ -168,7 +181,7 @@ npm run typecheck
 One Node.js process (TypeScript, Fastify) + Postgres + Caddy, via Docker Compose.
 
 - **Inbound:** Gmail poller (every 45s, Gmail history API) and the Boosend webhook both normalize into one `messages` timeline per lead; the same person on email + WhatsApp merges into one lead by email/phone.
-- **BrokerBay showings agent:** Ray's chat (`src/operator/`: WhatsApp via Boosend, Telegram, dashboard) feeds a separate Claude tool loop (`src/showing-agent/`). Its tools read freely but only *propose* changes; `src/showing-agent/actions.ts` runs a `pending_actions` row once Ray confirms. BrokerBay access is `src/channels/brokerbay/`: one persistent Chrome profile that signs itself in (`login.ts`), reads screens by capturing the JSON the app loads (`extract.ts`), and falls back to the web UI for bookings. Jobs keep it alive (20 min), sync both sides (10 min), and send the digests (7:15 / 18:30).
+- **BrokerBay showings agent:** Ray's chat (`src/operator/`: WhatsApp via HighLevel, Telegram, dashboard) feeds a separate Claude tool loop (`src/showing-agent/`). Its tools read freely but only *propose* changes; `src/showing-agent/actions.ts` runs a `pending_actions` row once Ray confirms. BrokerBay access is `src/channels/brokerbay/`: one persistent Chrome profile that signs itself in (`login.ts`), reads screens by capturing the JSON the app loads (`extract.ts`), and falls back to the web UI for bookings. Jobs keep it alive (20 min), sync both sides (10 min), and send the digests (7:15 / 18:30).
 - **Agent:** each inbound message schedules a debounced turn (60s, so rapid texts collapse into one reply). A turn = load lead + timeline from Postgres → Claude (`ANTHROPIC_MODEL`, default `claude-sonnet-5`) with typed tools (`check_availability`, `book_showing`, `draft_offer`, `escalate_to_human`, …) → final text goes back out on the lead's channel. All state lives in Postgres; restarts lose nothing. Every turn is audit-logged in `agent_runs`.
 - **Jobs:** a Postgres-backed queue (`FOR UPDATE SKIP LOCKED`, 15s tick) runs reminders, follow-ups, and notifications — durable across restarts, no double-fires, 3 retries then you get an email.
 - **Offer safety:** `draft_offer` only writes a row and emails you. The single code path that can send an offer (`src/offers/approval.ts`) requires a valid single-use token or an authenticated dashboard action — i.e., you.

@@ -192,6 +192,15 @@ export async function setAppState(key: string, value: unknown) {
   state.appState.set(key, value);
 }
 
+export async function claimOnce(key: string): Promise<boolean> {
+  if (state.appState.has(key)) return false;
+  state.appState.set(key, now().toISOString());
+  return true;
+}
+export async function releaseClaim(key: string) {
+  state.appState.delete(key);
+}
+
 // Ray's listings
 export async function activeListings() {
   return state.myListings.filter((l) => l.status === "active");

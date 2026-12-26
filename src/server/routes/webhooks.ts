@@ -2,6 +2,8 @@ import type { FastifyInstance } from "fastify";
 import crypto from "node:crypto";
 import { config } from "../../config.js";
 import { normalizeBoosendWebhook } from "../../channels/boosend/inbound.js";
+import { isHighLevelId } from "../../channels/highlevel/client.js";
+import { handleHighLevelContact } from "../../channels/highlevel/inbound.js";
 import { normalizeTelegramUpdate } from "../../channels/telegram/inbound.js";
 import { ingestInbound, resolveLead } from "../../channels/ingest.js";
 import { normalizeShowingBotUpdate } from "../../operator/telegram.js";
@@ -95,6 +97,29 @@ export async function webhookRoutes(app: FastifyInstance): Promise<void> {
     });
 
     return reply.send({ ok: true, leadId: result.leadId, stored: result.stored });
+  });
+
+  // A HighLevel workflow ("Customer Replied" on WhatsApp) nudges the showings agent here.
+  // Body: {"contact_id":"{{contact.id}}"}; header x-webhook-secret. Nothing else in the body is used.
+  app.post("/webhooks/highlevel", async (req, reply) => {
+    const c = config();
+    if (!c.highLevelEnabled || !c.HIGHLEVEL_WEBHOOK_SECRET) return reply.status(404).send({ error: "not enabled" });
+    if (!safeEq(String(req.headers["x-webhook-secret"] ?? ""), c.HIGHLEVEL_WEBHOOK_SECRET)) {
+      return reply.status(401).send({ error: "invalid secret" });
+    }
+    const contactId = ((req.body ?? {}) as { contact_id?: unknown }).contact_id;
+    if (!isHighLevelId(contactId)) return reply.status(400).send({ error: "contact_id missing" });
+    try {
+      // Handled here, not in a job: a sign-in code must get through while a BrokerBay job is waiting for it.
+      const handled = await handleHighLevelContact(contactId);
+      // The webhook can beat HighLevel's own message list by a moment: look once more.
+      if (!handled) await enqueue({ type: "highlevel-inbound", payload: { contactId }, runAt: new Date(Date.now() + 10_000), dedupeKey: `highlevel-inbound:${contactId}` });
+      return reply.send({ ok: true, handled });
+    } catch (err) {
+      req.log.error({ err: (err as Error).message }, "highlevel webhook: will retry");
+      await enqueue({ type: "highlevel-inbound", payload: { contactId }, runAt: new Date(Date.now() + 15_000), dedupeKey: `highlevel-inbound:${contactId}` });
+      return reply.send({ ok: true, queued: true });
+    }
   });
 
   app.post("/webhooks/telegram", async (req, reply) => {

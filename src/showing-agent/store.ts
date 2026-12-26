@@ -209,6 +209,21 @@ export async function setAppState(key: string, value: unknown): Promise<void> {
     .onConflictDoUpdate({ target: schema.appState.key, set: { value, updatedAt: new Date() } });
 }
 
+/** True for the first caller with this key, false for everyone after. */
+export async function claimOnce(key: string): Promise<boolean> {
+  const rows = await db()
+    .insert(schema.appState)
+    .values({ key, value: new Date().toISOString() })
+    .onConflictDoNothing({ target: schema.appState.key })
+    .returning({ key: schema.appState.key });
+  return rows.length > 0;
+}
+
+/** Undo a claim whose work failed, so it can be tried again. */
+export async function releaseClaim(key: string): Promise<void> {
+  await db().delete(schema.appState).where(eq(schema.appState.key, key));
+}
+
 // ---------- Ray's listings (listing side) ----------
 
 export async function activeListings(): Promise<Listing[]> {

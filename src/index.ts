@@ -46,7 +46,8 @@ async function main(): Promise<void> {
   await scheduleStatusSync(60_000);
 
   if (!c.gmailEnabled) console.warn("[warn] Gmail/Calendar not configured — run `npm run auth:google` and fill in .env");
-  if (!c.boosendEnabled) console.warn("[warn] Boosend not configured — WhatsApp/Instagram disabled");
+  if (c.highLevelEnabled && !c.HIGHLEVEL_WEBHOOK_SECRET) console.warn("[warn] HIGHLEVEL_WEBHOOK_SECRET missing: WhatsApp through HighLevel is off");
+  if (!c.boosendEnabled) console.warn("[warn] Boosend not configured: lead replies on WhatsApp/Instagram are off");
   if (!c.ANTHROPIC_API_KEY && !c.MOCK_ANTHROPIC) {
     console.warn("[warn] ANTHROPIC_API_KEY missing — agent replies will fail until it is set");
   }

@@ -37,6 +37,8 @@ export interface OperatorChannel {
   supportsButtons?: boolean;
   /** Send to an address on this channel (e.g. a Telegram chat id). Returns the message ref. */
   send(address: string, msg: OperatorMessage): Promise<{ ref: string | null }>;
+  /** False when the channel later reports that a sent message didn't arrive. */
+  delivered?(address: string, ref: string): Promise<boolean>;
   /** Remove the buttons from an earlier message (after a decision). */
   clearButtons(address: string, ref: string): Promise<void>;
   /** Show "typing…" while the bot works. */
@@ -103,7 +105,7 @@ export async function channelSupportsButtons(chatKey: string): Promise<boolean> 
 
 const WA_CHATS_KEY = "whatsapp_operator_chats";
 
-/** Remember Ray's WhatsApp chat (we only learn its Boosend contact id when he first writes). */
+/** Remember Ray's WhatsApp chat (we only learn its contact id when he first writes). */
 export async function rememberWhatsappChat(chatKey: string): Promise<void> {
   const { getAppState, setAppState } = await import("../showing-agent/store.js");
   const known = (await getAppState<string[]>(WA_CHATS_KEY)) ?? [];
@@ -117,7 +119,9 @@ export async function rememberWhatsappChat(chatKey: string): Promise<void> {
 export async function operatorChatKeys(): Promise<string[]> {
   const c = config();
   const { getAppState } = await import("../showing-agent/store.js");
-  const whatsapp = ((await getAppState<string[]>(WA_CHATS_KEY).catch(() => null)) ?? []).filter((k) => k.startsWith("whatsapp:"));
+  const whatsapp = ((await getAppState<string[]>(WA_CHATS_KEY).catch(() => null)) ?? [])
+    .filter((k) => k.startsWith("whatsapp:"))
+    .sort((a, b) => Number(b.startsWith("whatsapp:hl:")) - Number(a.startsWith("whatsapp:hl:"))); // HighLevel first
   const telegram = c.showingBotEnabled ? c.allowedTelegramUserIds.map((id) => `telegram:${id}`) : [];
   return c.OPERATOR_PRIMARY_CHANNEL === "telegram" ? [...telegram, ...whatsapp] : [...whatsapp, ...telegram];
 }
@@ -134,7 +138,9 @@ export async function notifyOperators(msg: OperatorMessage | string): Promise<vo
   const m = typeof msg === "string" ? { text: msg } : msg;
   for (const key of await operatorChatKeys()) {
     try {
-      await sendToOperator(key, m);
+      const { ref } = await sendToOperator(key, m);
+      const target = ref ? await resolve(key) : null;
+      if (target?.channel.delivered && !(await target.channel.delivered(target.address, ref!))) throw new Error("message was not delivered");
       return;
     } catch (err) {
       console.error(`[operator] notify via ${key.split(":")[0]} failed:`, (err as Error).message);

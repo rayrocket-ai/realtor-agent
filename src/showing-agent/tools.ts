@@ -31,6 +31,7 @@ import {
 } from "../showings/scheduler.js";
 import { renderTourSummaryHtml, renderTourSummaryText, escapeHtml } from "../showings/summary.js";
 import type { BrokerbayListingRow, Listing, ShowingRequest } from "../db/schema.js";
+import { crmTools } from "./crm-tools.js";
 import { alertSessionExpired, clearSessionAlert } from "./alerts.js";
 import { confirmAndExecute, decideAction, proposeAction } from "./actions.js";
 import {
@@ -858,7 +859,7 @@ export const brokerbayKnowledgeTools: OperatorTool[] = [
 ];
 
 function allOperatorTools(): OperatorTool[] {
-  return [...showingAgentTools, ...brokerbayKnowledgeTools];
+  return [...showingAgentTools, ...brokerbayKnowledgeTools, ...(config().highLevelEnabled ? crmTools : [])];
 }
 
 export function showingToolDefinitions(): Anthropic.Tool[] {

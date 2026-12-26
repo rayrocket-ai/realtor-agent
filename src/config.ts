@@ -35,6 +35,12 @@ const envSchema = z.object({
 
   HIGHLEVEL_API_TOKEN: z.string().default(""),
   HIGHLEVEL_LOCATION_ID: z.string().default(""),
+  // Shared secret the HighLevel workflow sends as x-webhook-secret to POST /webhooks/highlevel.
+  HIGHLEVEL_WEBHOOK_SECRET: z.string().default(""),
+  // This agent's own WhatsApp number in HighLevel. Messages to other numbers are left alone.
+  HIGHLEVEL_WHATSAPP_NUMBER: z.string().default(""),
+  // The agent's own HighLevel user, so notes carry its name (optional).
+  HIGHLEVEL_AGENT_USER_ID: z.string().default(""),
 
   TELEGRAM_BOT_TOKEN: z.string().default(""),
   TELEGRAM_WEBHOOK_SECRET: z.string().default(""),
@@ -45,7 +51,7 @@ const envSchema = z.object({
   SHOWING_BOT_WEBHOOK_SECRET: z.string().default(""),
   // Telegram user ids allowed to use the showing bot (comma-separated). Send /whoami to the bot to see yours.
   ALLOWED_TELEGRAM_USER_IDS: z.string().default(""),
-  // Ray's own WhatsApp number(s), messaging the business number through Boosend (comma-separated).
+  // Ray's own WhatsApp number(s), messaging the agent's number through HighLevel or Boosend (comma-separated).
   ALLOWED_WHATSAPP_NUMBERS: z.string().default(""),
   // Where the bot reaches Ray first: whatsapp or telegram (the other, then email, are fallbacks).
   OPERATOR_PRIMARY_CHANNEL: z.enum(["whatsapp", "telegram"]).default("whatsapp"),
