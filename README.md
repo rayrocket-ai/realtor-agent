@@ -61,6 +61,7 @@ The script installs Docker, sets up the firewall, generates passwords, asks for 
    - Header `x-webhook-secret`: the `HIGHLEVEL_WEBHOOK_SECRET` the bootstrap printed
    - Raw body `{"contact_id":"{{contact.id}}"}`
 5. Turn off any Conversation AI bot on that number, or both will answer.
+6. Send the agent a WhatsApp message, then run `docker compose exec app node dist/cli/highlevel-check.js`. It lists anything still missing. It only reads.
 
 The webhook only says who wrote. The agent reads the message back from HighLevel, answers only numbers in `ALLOWED_WHATSAPP_NUMBERS`, and handles each message once. Showings that are booked, moved, cancelled or changed are noted on the client's record when exactly one client has that full name; otherwise the agent asks which client it is. Lockbox codes and access instructions are never put in a note.
 

@@ -125,6 +125,9 @@ docker compose stop app >/dev/null 2>&1 || true
 docker compose run --rm app node dist/cli/brokerbay-check.js || echo "BrokerBay check failed: see the message above and data/brokerbay/debug/ screenshots (docker compose exec app ls data/brokerbay/debug)."
 docker compose start app >/dev/null 2>&1 || docker compose up -d
 
+say "Checking HighLevel (reads only, sends nothing)"
+docker compose exec -T app node dist/cli/highlevel-check.js || echo "Fix the lines marked above, then run: docker compose exec app node dist/cli/highlevel-check.js"
+
 say "Installing nightly database backup (03:30, keeps 14)"
 CRON_LINE="30 3 * * * ${APP_DIR}/scripts/backup.sh >> /var/log/realtor-agent-backup.log 2>&1"
 ( crontab -l 2>/dev/null | grep -v backup.sh ; echo "$CRON_LINE" ) | crontab -

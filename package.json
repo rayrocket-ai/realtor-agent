@@ -17,6 +17,7 @@
     "telegram:setup": "tsx src/cli/telegram-setup.ts",
     "showing-agent": "tsx src/cli/showing-agent.ts",
     "showing-bot": "tsx src/showing-bot.ts",
+    "highlevel:check": "tsx src/cli/highlevel-check.ts",
     "brokerbay:login": "tsx src/cli/brokerbay-login.ts",
     "brokerbay:check": "tsx src/cli/brokerbay-check.ts",
     "brokerbay:record": "tsx src/cli/brokerbay-record.ts",

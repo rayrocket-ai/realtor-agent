@@ -21,6 +21,7 @@ Object.assign(process.env, {
 });
 
 import { state, createShowingRequests } from "../../showing-agent/test-store.js";
+import { checkHighLevel } from "./check.js";
 import { handleHighLevelContact } from "./inbound.js";
 import { notifyOperators, registerOperatorChannel, sendToOperator, type OperatorMessage } from "../../operator/channel.js";
 import { setDeliveryCheckMs } from "../../operator/whatsapp.js";
@@ -79,6 +80,7 @@ beforeEach(() => {
     if (u.pathname === "/contacts/search") return json({ contacts });
     const note = u.pathname.match(/^\/contacts\/([^/]+)\/notes$/);
     if (note) { notes.push({ contactId: note[1]!, ...body }); return json({ note: {} }); }
+    if (u.pathname.startsWith("/users/")) return json({ name: "Showings Agent" });
     const one = u.pathname.match(/^\/contacts\/([^/]+)$/);
     if (one) return json({ contact: contacts.find((c) => c.id === one[1]) });
     throw new Error(`unexpected ${u.pathname}`);
@@ -206,6 +208,35 @@ describe("messages to the paperwork agent's number", () => {
     expect(await handleHighLevelContact(RAY)).toBe(0);
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ fromNumber: "+16475550003", message: expect.stringMatching(text) });
+  });
+});
+
+describe("go-live check", () => {
+  const bad = async () => (await checkHighLevel()).filter((l) => !l.ok).map((l) => l.text);
+  // The fake search has no contact filter here, so give it one.
+  const withContact = () => {
+    const f = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      const u = new URL(url);
+      if (u.searchParams.get("lastMessageType")) return new Response(JSON.stringify({ conversations: [{ contactId: RAY }] }));
+      return f(url, init);
+    }) as typeof fetch;
+  };
+
+  it("passes when Ray's message reached an agent, and changes nothing", async () => {
+    withContact();
+    messages = [inbound("m1", "hi")];
+    expect(await bad()).toEqual([]);
+    expect([sent, notes, fired, enqueued].every((x) => x.length === 0)).toBe(true);
+  });
+
+  it("names the missing permission, the missing message, and a missing number", async () => {
+    withContact();
+    failWith = { match: /contacts/, status: 401 };
+    expect(await bad()).toEqual([expect.stringContaining('"View Contacts"'), expect.stringContaining("No WhatsApp message")]);
+    failWith = null;
+    messages = [inbound("m1", "hi", { to: undefined })];
+    expect(await bad()).toEqual([expect.stringContaining("which number you wrote to")]);
   });
 });
 

@@ -106,6 +106,18 @@ export interface HighLevelMessage {
   status?: string;
 }
 
+/** Contacts whose latest message was on WhatsApp, newest first. */
+export async function latestWhatsappContacts(): Promise<string[]> {
+  const q = new URLSearchParams({ locationId: config().HIGHLEVEL_LOCATION_ID, lastMessageType: "TYPE_WHATSAPP", sortBy: "last_message_date", sort: "desc", limit: "10" });
+  const res = await hl<{ conversations?: Array<{ contactId: string }> }>("GET", `/conversations/search?${q}`, V_CONVERSATIONS);
+  return (res.conversations ?? []).map((c) => c.contactId);
+}
+
+export async function getUserName(id: string): Promise<string> {
+  const u = await hl<{ name?: string; firstName?: string }>("GET", `/users/${encodeURIComponent(id)}`, V_CONTACTS);
+  return u.name ?? u.firstName ?? "";
+}
+
 /** The contact's newest messages in this location, newest first. */
 export async function recentMessages(contactId: string): Promise<HighLevelMessage[]> {
   const q = new URLSearchParams({ locationId: config().HIGHLEVEL_LOCATION_ID, contactId });
