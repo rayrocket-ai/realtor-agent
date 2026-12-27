@@ -128,7 +128,7 @@ The BrokerBay password, an Anthropic API key, and the Telegram token were pasted
 
 ### Set up the server (Hetzner)
 
-1. **Get into the server without the lost root password.** In the Hetzner Cloud console open the CCX23 and choose **Rebuild** with Ubuntu 24.04, adding your Mac's SSH key. This wipes the server, and nothing was running on it. Or use **Rescue → Reset root password**, which shows a new password in the console.
+1. **Get into the server without the lost root password.** In the Hetzner Cloud console open the CCX23 and choose **Rescue → Reset root password**, which shows a new password and wipes nothing. Don't choose **Rebuild** (it erases the server) until you know what is on it: the Caddyfile routes to Central Command, Ali, the campaign dashboard and `homes.rayrealestate.ca`. Once in, run `docker ps -a` and `ls /opt` first. If those services are there, don't run the bootstrap script as is, because it also wants ports 80 and 443.
 2. SSH in and follow [Bootstrap the server](#1-bootstrap-the-server) above. The script now also asks for your BrokerBay email and password (the password isn't shown as you type), and for your own WhatsApp number. It then runs a sign-in check that signs in and reads your buyer showings, and prints where it got stuck if it fails.
 3. **HighLevel:** follow [Connect HighLevel](#2b-connect-highlevel-your-whatsapp-chat-with-the-showings-agent-and-client-notes) (the script prints the URL and secret). Then message the agent's number from your own phone, e.g. "what's my day?".
 4. **Gmail (for BrokerBay emails and sign-in codes):** in Google Cloud, set the OAuth consent screen to **In production**. In "Testing", Google expires the sign-in every 7 days.
